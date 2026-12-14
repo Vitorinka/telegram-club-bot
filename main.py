@@ -11476,7 +11476,11 @@ async def newme_select(callback: types.CallbackQuery, state: FSMContext):
         nonce = secrets.token_hex(8)
         await state.set_data({"nonce": nonce, "uid": uid, "quote": q})
         await state.set_state(NewMeStates.confirm)
-        rows = [[InlineKeyboardButton(text="Подтверждаю условия и перехожу к оплате", callback_data=f"nm:{nonce}:pay")]]
+        confirmation = "Подтверждаю условия и перехожу к оплате"
+        if not q["sub"]:
+            confirmation = ("Подтверждаю оплату и автопродление" if q["renew"]
+                            else "Подтверждаю разовую оплату")
+        rows = [[InlineKeyboardButton(text=confirmation, callback_data=f"nm:{nonce}:pay")]]
         if not q["sub"]:
             option = "once" if q["renew"] else "renew"
             label = "Без автопродления" if q["renew"] else "Выбрать регулярное продление"

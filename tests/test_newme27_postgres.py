@@ -159,6 +159,7 @@ class CampaignTests(unittest.TestCase):
 
     def test_new_year_without_consent(self):
         self.order("sub_12")
+        self.assertNotIn("setup_future_usage", self.intent)
         self.flow.process(self.key)
         self.check(NOW + timedelta(days=365), False)
         self.api.Subscription.create.assert_not_called()
@@ -172,6 +173,62 @@ class CampaignTests(unittest.TestCase):
         self.flow.process(self.key)
         self.check(NOW + timedelta(days=180), False)
         self.assertEqual(self.q["kind"], "returning")
+
+    def test_returning_year_opt_in_requires_current_confirmation(self):
+        self.query("UPDATE users SET first_payment_done=true,auto_renew=false")
+        data = {"uid": 123, "nonce": "first"}
+        state = AsyncMock()
+        state.get_data.return_value = data
+        state.set_data.side_effect = data.update
+        message = AsyncMock()
+        message.chat.type = "private"
+        callback = SimpleNamespace(
+            from_user=SimpleNamespace(id=123), message=message, answer=AsyncMock()
+        )
+
+        def tap(action):
+            callback.data = "nm:" + action
+            with patch.object(self.bot, "newme_campaign", return_value=self.flow):
+                asyncio.run(self.bot.newme_select(callback, state))
+
+        tap("first:sub_12")
+        self.assertFalse(data["quote"]["renew"])
+        initial = data["nonce"]
+        tap(initial + ":renew")
+        text = message.edit_text.await_args.args[0]
+        for expected in ("348,50 €", "410 €", "12 мес.", "до отмены", promo.date(NOW + timedelta(days=365))):
+            self.assertIn(expected, text)
+        markup = message.edit_text.await_args.kwargs["reply_markup"]
+        self.assertIn("автопродление", markup.inline_keyboard[0][0].text)
+        tap(initial + ":pay")
+        self.api.checkout.Session.create.assert_not_called()
+        tap(data["nonce"] + ":pay")
+        self.assertEqual(self.intent["setup_future_usage"], "off_session")
+        self.api.Subscription.create.assert_not_called()
+        self.session["status"] = "complete"
+        self.flow.process(self.key)
+        self.flow.process(self.key)
+        self.check(NOW + timedelta(days=365), True)
+        self.api.Subscription.create.assert_called_once()
+        self.assertEqual(self.api.Subscription.create.call_args.kwargs["items"], [{"price": "price_sub_12"}])
+        self.assertEqual(self.flow.load(self.key)["kind"], "returning")
+
+    def test_missing_payment_method_does_not_subscribe_with_another_card(self):
+        self.order(renew=True)
+        self.intent.pop("payment_method")
+        self.flow.process(self.key)
+        self.api.Subscription.create.assert_not_called()
+        self.assertEqual(self.flow.load(self.key)["state"], "review")
+        self.assertEqual(self.query("SELECT paid FROM users"), [(False,)])
+
+    def test_december_last_day_imminent_renewal_still_blocked(self):
+        self.active("sub_1")
+        at = promo.END - timedelta(minutes=5)
+        self.live[0]["items"]["data"][0]["current_period_end"] = promo.seconds(at + timedelta(hours=24))
+        with patch.object(promo, "now", return_value=at), self.assertRaisesRegex(promo.Unsafe, "near_renewal"):
+            self.flow.quote(123, "sub_12")
+        self.api.checkout.Session.create.assert_not_called()
+        self.api.Subscription.modify.assert_not_called()
 
     def test_monthly_prepaid_six(self):
         self.active("sub_1")

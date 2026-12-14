@@ -89,6 +89,19 @@ def move_args(order_id, until, sub):
     return args
 
 
+def new_subscription_args(order_id, uid, customer, price, method, until):
+    require(customer and price and method, "subscription_payment_method")
+    return dict(
+        customer=customer,
+        items=[{"price": price}],
+        default_payment_method=method,
+        trial_end=seconds(until),
+        proration_behavior="none",
+        metadata={"newme27_order": order_id, "telegram_id": str(uid)},
+        idempotency_key="newme27:subscribe:" + order_id,
+    )
+
+
 def identifier(x):
     return x if isinstance(x, str) else val(x, "id")
 
@@ -125,12 +138,14 @@ def description(q):
         text.append("Текущий доступ до " + date(datetime.utcfromtimestamp(q["base"])))
     text.append("Доступ после оплаты до " + projected)
     if q["renew"]:
+        if not q["sub"]:
+            text.append("Вы выбрали подписку. Карта будет сохранена для автосписаний.")
         text.append(
             "Следующее автосписание: "
             + projected
             + " · "
             + format_eur(q["renew_amount"])
-            + f". Далее по обычной цене за {q['renew_months']} мес."
+            + f". Далее раз в {q['renew_months']} мес. по полной цене без скидки до отмены."
         )
         text.append("Автопродление можно отключить в профиле.")
     else:
@@ -578,13 +593,9 @@ class Campaign:
                 require(now() - order["paid_at"] < timedelta(hours=20), "create_recheck")
                 pi = self.stripe.PaymentIntent.retrieve(order["payment_id"])
                 sub = self.stripe.Subscription.create(
-                    customer=customer,
-                    items=[{"price": q["price"]}],
-                    default_payment_method=identifier(val(pi, "payment_method")),
-                    trial_end=seconds(target),
-                    proration_behavior="none",
-                    metadata={"newme27_order": key, "telegram_id": str(q["uid"])},
-                    idempotency_key="newme27:subscribe:" + key,
+                    **new_subscription_args(
+                        key, q["uid"], customer, q["price"], identifier(val(pi, "payment_method")), target
+                    )
                 )
         else:
             require(not sub)
