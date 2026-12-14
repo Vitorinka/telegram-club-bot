@@ -37,6 +37,16 @@ def subscription(code="sub_1", cancel=False):
 
 
 class PromoTests(unittest.TestCase):
+    def test_code_variants_share_deadline_and_kill_switch(self):
+        for code in ("NEWME27", "newme_27", "NewMe 27", " newME-27 "):
+            with self.subTest(code=code), patch.dict(os.environ, NEWME27_ENABLED="true"):
+                self.assertTrue(promo.valid(code, NOW))
+                self.assertFalse(promo.valid(code, promo.END))
+            with patch.dict(os.environ, NEWME27_ENABLED="false"):
+                self.assertFalse(promo.valid(code, NOW))
+        for bad in (None, "NEWME--27", "NEWME  27", "NEWME_ 27", "NEWME27!", "N-EWME27"):
+            self.assertFalse(promo.matches(bad))
+
     def test_clock_refuses_enabled_test_endpoint_before_writes(self):
         with patch.object(clocks, "stripe") as sdk:
             endpoint = sdk.WebhookEndpoint.list.return_value

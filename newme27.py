@@ -1,5 +1,6 @@
 """One-off prepaid access. All timestamps persisted here are UTC without tzinfo."""
 
+import hashlib
 import json
 import logging
 import os
@@ -49,8 +50,18 @@ def enabled(at=None):
     return os.getenv("NEWME27_ENABLED", "").lower() == "true" and (at or now()) < END
 
 
+def matches(code):
+    return isinstance(code, str) and code.strip().upper() in (
+        "NEWME27", "NEWME_27", "NEWME 27", "NEWME-27",
+    )
+
+
 def valid(code, at=None):
-    return enabled(at) and code.strip().upper() == "NEWME27"
+    return enabled(at) and matches(code)
+
+
+def switch_key(session_id):
+    return "newme27:replace:" + hashlib.sha256(session_id.encode()).hexdigest()
 
 
 def extended(at, previous, code):
@@ -308,7 +319,66 @@ class Campaign:
             kind="extension" if base else ("returning" if u["first_payment_done"] or pointer else "new"),
         )
 
-    def reserve(self, q):
+    def ordinary_offer(self, uid, expected=None):
+        """Bind the confirmation to one open, unbound ordinary Checkout, never its URL."""
+        with self.transaction() as cur:
+            lock_user(cur, uid)
+            cur.execute(
+                """SELECT id, stripe_session_id, tariff_code, mode, status,
+                          stripe_subscription_id, completed_at,
+                          (SELECT max(id) FROM checkout_sessions WHERE telegram_id=%s)
+                   FROM checkout_sessions WHERE telegram_id=%s AND status IN
+                   ('creating','creation_unknown','open','payment_pending','manual_review_required')
+                   FOR UPDATE""", (uid, uid),
+            )
+            rows = cur.fetchall()
+            if not rows and expected is None:
+                return None
+            require(len(rows) == 1, "ordinary")
+            rid, sid, tariff, mode, status, sub, completed, latest = rows[0]
+            require(status == "open" and sid and not sub and not completed, "ordinary")
+            require(tariff in ("sub_trial", "sub_1", "sub_6", "sub_12")
+                    and mode == ("payment" if tariff == "sub_trial" else "subscription"), "ordinary")
+            offer = dict(id=rid, key=switch_key(sid), tariff=tariff, latest=latest)
+            require(expected is None or expected == offer, "changed")
+            cur.execute("""SELECT 1 FROM newme27_orders WHERE telegram_id=%s
+                           AND state NOT IN ('expired','cancelled')""", (uid,))
+            require(not cur.fetchone(), "reserved")
+
+        # Stripe calls run outside the DB transaction. A completed or ambiguous
+        # payment must never be treated as an abandoned Checkout.
+        def verify(wanted):
+            session = self.stripe.checkout.Session.retrieve(sid, expand=["payment_intent"])
+            days = {"sub_trial": 7, "sub_1": 30, **DAYS}[tariff]
+            require(
+                identifier(session) == sid and val(session, "mode") == mode
+                and val(session, "client_reference_id") == str(uid)
+                and val(session, "metadata", "telegram_id") == str(uid)
+                and val(session, "metadata", "days") == str(days)
+                and not val(session, "metadata", "payment_kind")
+                and val(session, "status") == wanted and val(session, "payment_status") == "unpaid"
+                and not val(session, "subscription") and not val(session, "invoice")
+                and not val(session, "setup_intent")
+                and not val(session, "after_expiration", "recovery", "enabled"),
+                "ordinary",
+            )
+            intent = val(session, "payment_intent")
+            if intent is not None:
+                require(val(intent, "status") in ("requires_payment_method", "canceled")
+                        and val(intent, "amount_received") == 0
+                        and val(intent, "amount_capturable") == 0, "ordinary")
+
+        verify("open")
+        if expected is None:
+            return offer
+        require(enabled(), "ended")
+        expired = self.stripe.checkout.Session.expire(sid, idempotency_key=offer["key"])
+        require(identifier(expired) == sid and val(expired, "status") == "expired"
+                and val(expired, "payment_status") == "unpaid", "ordinary")
+        verify("expired")
+        return sid
+
+    def reserve(self, q, replaced=None):
         uid = q["uid"]
         with self.transaction() as cur:
             lock_user(cur, uid)
@@ -326,6 +396,21 @@ class Campaign:
                 and u["stripe_customer_id"] in (None, q["customer"])
             )
             self.verify_owners(cur, uid, q["customer"], q["sub"], q["history"])
+            if replaced:
+                # The signed expired webhook may already have closed this row.
+                # Close it and claim the discount under the same user-wide lock.
+                offer, sid = replaced
+                cur.execute(
+                    """UPDATE checkout_sessions SET status='expired', updated_at=NOW()
+                       WHERE id=%s AND telegram_id=%s AND stripe_session_id=%s AND tariff_code=%s
+                         AND status IN ('open','expired') AND completed_at IS NULL
+                         AND stripe_subscription_id IS NULL
+                         AND NOT EXISTS (SELECT 1 FROM checkout_sessions
+                                         WHERE telegram_id=%s AND id>%s)
+                       RETURNING id""",
+                    (offer["id"], uid, sid, offer["tariff"], uid, offer["latest"]),
+                )
+                require(cur.fetchone(), "ordinary")
             cur.execute(
                 """SELECT 1 FROM checkout_sessions WHERE telegram_id=%s AND
                            status IN ('creating','creation_unknown','open','payment_pending','manual_review_required')
@@ -355,9 +440,13 @@ class Campaign:
             )
             return one(cur)
 
-    def checkout(self, q):
+    def checkout(self, q, replace=None):
         require(self.quote(q["uid"], q["tariff"], q["renew"]) == q, "changed")
-        order = self.reserve(q)
+        replaced = None
+        if replace is not None:
+            sid = self.ordinary_offer(q["uid"], replace)
+            replaced = (replace, sid)
+        order = self.reserve(q, replaced)
         session = self.session(order)
         require(val(session, "status") == "open" and val(session, "url"), "reserved")
         return val(session, "url")

@@ -4,6 +4,7 @@ import json
 from types import SimpleNamespace
 import os
 import unittest
+from aiogram.fsm.storage.base import StorageKey
 from contextlib import closing
 from datetime import timedelta
 from unittest.mock import patch, Mock, AsyncMock
@@ -344,6 +345,158 @@ class CampaignTests(unittest.TestCase):
         with self.assertRaises(promo.Unsafe):
             self.flow.checkout(self.flow.quote(123, "sub_6"))
         self.api.checkout.Session.create.assert_not_called()
+
+    def ordinary(self, code="sub_12"):
+        self.query("""INSERT INTO checkout_sessions
+                   (telegram_id,tariff_code,mode,stripe_session_id,status,idempotency_key)
+                   VALUES (123,%s,'subscription','cs_old','open','old')""", (code,))
+        session = dict(
+            id="cs_old", status="open", payment_status="unpaid", mode="subscription",
+            client_reference_id="123", metadata=dict(telegram_id="123", days=str(
+                {"sub_1": 30, **promo.DAYS}[code])),
+        )
+        api = self.api.checkout.Session
+        api.retrieve.side_effect = lambda sid, **kw: session.copy() if sid == "cs_old" else self.session
+
+        def expire(sid, idempotency_key):
+            self.assertEqual((sid, idempotency_key), ("cs_old", promo.switch_key("cs_old")))
+            api.create.assert_not_called()
+            session["status"] = "expired"
+            return session.copy()
+
+        api.expire.side_effect = expire
+        return session
+
+    def switch_dialog(self, code="sub_12"):
+        self.ordinary(code)
+        bot = self.bot
+        state = bot.FSMContext(storage=bot.PostgresFSMStorage(self.conn),
+                               key=StorageKey(bot_id=10, chat_id=123, user_id=123))
+        message = SimpleNamespace(text="NewMe-27", from_user=SimpleNamespace(id=123),
+                                  chat=SimpleNamespace(type="private"), answer=AsyncMock(), edit_text=AsyncMock())
+        with patch.object(bot, "newme_campaign", return_value=self.flow), patch.object(bot, "get_db_conn", self.conn):
+            asyncio.run(bot.newme_code(message, state))
+        prompt = message.answer.await_args
+        self.assertIn("Хотите применить промокод и получить скидку 15%?", prompt.args[0])
+        rows = prompt.kwargs["reply_markup"].inline_keyboard
+        self.assertEqual([r[0].text for r in rows], ["Применить скидку 15%", "Оставить прежнюю оплату"])
+        self.assertNotIn("cs_old", json.dumps(asyncio.run(state.get_data())))
+
+        def tap(data, uid=123):
+            callback = SimpleNamespace(message=message, from_user=SimpleNamespace(id=uid),
+                                       data=data, answer=AsyncMock())
+            with patch.object(bot, "newme_campaign", return_value=self.flow):
+                asyncio.run(bot.newme_select(callback, state))
+
+        return message, tap, rows
+
+    def test_switch_keep_is_final_and_foreign_callback_cannot_replace(self):
+        message, tap, rows = self.switch_dialog()
+        tap(rows[0][0].callback_data, uid=999)
+        message.edit_text.assert_not_awaited()
+        tap(rows[1][0].callback_data)
+        self.assertIn("без изменений", message.edit_text.await_args.args[0])
+        tap(rows[0][0].callback_data)
+        self.assertEqual(self.query("SELECT status FROM checkout_sessions"), [("open",)])
+        self.api.checkout.Session.expire.assert_not_called()
+        self.api.checkout.Session.create.assert_not_called()
+
+    def test_switch_confirm_same_tariff_expire_before_create_and_replay(self):
+        message, tap, rows = self.switch_dialog()
+        tap(rows[0][0].callback_data)
+        terms = message.edit_text.await_args
+        self.assertIn("348,50 €", terms.args[0])
+        self.api.checkout.Session.expire.assert_not_called()
+        pay = terms.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+        tap(pay)
+        tap(pay)
+        self.api.checkout.Session.expire.assert_called_once()
+        self.api.checkout.Session.create.assert_called_once()
+        self.assertEqual(self.query("SELECT status FROM checkout_sessions"), [("expired",)])
+        self.assertEqual(self.query("SELECT tariff,total_minor,state FROM newme27_orders"),
+                         [("sub_12", 34850, "open")])
+        self.assertEqual(self.query("SELECT paid FROM users"), [(False,)])
+        self.api.PaymentIntent.capture.assert_not_called()
+
+    def test_switch_monthly_requires_eligible_tariff_selection(self):
+        message, tap, rows = self.switch_dialog("sub_1")
+        tap(rows[0][0].callback_data)
+        options = message.answer.await_args.kwargs["reply_markup"].inline_keyboard
+        self.assertEqual([r[0].text for r in options], ["6 месяцев", "12 месяцев"])
+        tap(options[0][0].callback_data)
+        self.api.checkout.Session.expire.assert_not_called()
+        tap(message.edit_text.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data)
+        self.assertEqual(self.query("SELECT total_minor FROM newme27_orders"), [(20400,)])
+
+    def test_switch_rechecks_live_payment_proof_and_owner(self):
+        session = self.ordinary()
+        offer = self.flow.ordinary_offer(123)
+        q = self.flow.quote(123, "sub_12")
+        for changes in (
+            dict(status="complete"), dict(payment_status="paid"), dict(payment_status="processing"),
+            dict(subscription="sub_other"), dict(invoice="in_other"), dict(client_reference_id="456"),
+            dict(metadata={"telegram_id":"456", "days":"365"}), dict(id="cs_changed"),
+            dict(payment_intent="pi_unexpanded"),
+            *(dict(payment_intent=dict(status=s, amount_received=0, amount_capturable=0))
+              for s in ("processing", "requires_action", "requires_capture", "succeeded")),
+        ):
+            with self.subTest(changes=changes), patch.dict(session, changes), self.assertRaises(promo.Unsafe):
+                self.flow.checkout(q, replace=offer)
+        for status in ("payment_pending", "completed", "manual_review_required"):
+            self.query("UPDATE checkout_sessions SET status=%s", (status,))
+            with self.assertRaises(promo.Unsafe):
+                self.flow.checkout(q, replace=offer)
+        self.query("UPDATE checkout_sessions SET status='open', stripe_session_id='cs_other'")
+        with self.assertRaises(promo.Unsafe):
+            self.flow.checkout(q, replace=offer)
+        self.api.checkout.Session.expire.assert_not_called()
+        self.api.checkout.Session.create.assert_not_called()
+
+    def test_switch_ambiguous_expiration_or_concurrent_payment_blocks_discount(self):
+        session = self.ordinary()
+        offer = self.flow.ordinary_offer(123)
+        q = self.flow.quote(123, "sub_6")
+        api = self.api.checkout.Session
+        for result in (TimeoutError(), dict(session, status="complete", payment_status="paid"),
+                       dict(session, status="expired", id="cs_other"), dict(session, status="expired")):
+            api.expire.side_effect = [result]
+            with self.assertRaises((TimeoutError, promo.Unsafe)):
+                self.flow.checkout(q, replace=offer)
+        self.assertEqual(self.query("SELECT status FROM checkout_sessions"), [("open",)])
+
+        def race(*args, **kwargs):
+            self.query("UPDATE checkout_sessions SET status='completed', completed_at=NOW()")
+            session["status"] = "expired"
+            return session
+
+        api.expire.side_effect = race
+        with self.assertRaises(promo.Unsafe):
+            self.flow.checkout(q, replace=offer)
+        self.assertEqual(self.query("SELECT status FROM checkout_sessions"), [("completed",)])
+        self.assertFalse(self.query("SELECT 1 FROM newme27_orders"))
+        api.create.assert_not_called()
+
+    def test_switch_expired_webhook_before_reservation_does_not_prompt_retry(self):
+        session = self.ordinary()
+        offer = self.flow.ordinary_offer(123)
+        expire = self.api.checkout.Session.expire.side_effect
+
+        def webhook(sid, idempotency_key):
+            expired = expire(sid, idempotency_key)
+            event = dict(id="evt_replace", created=promo.seconds(NOW), type="checkout.session.expired",
+                         request=dict(idempotency_key=idempotency_key), data=dict(object=expired))
+            req = SimpleNamespace(path="/stripe-payment", host="club.example", content_type="application/json",
+                                  headers={"Stripe-Signature":"sig"}, read=AsyncMock(return_value=b"{}"))
+            with patch.object(self.bot, "get_db_conn", self.conn), \
+                 patch.object(self.bot, "construct_verified_stripe_event", return_value=event):
+                self.assertEqual(asyncio.run(self.bot.stripe_webhook(req)).status, 200)
+            self.assertEqual(self.query("SELECT status FROM checkout_sessions"), [("expired",)])
+            return session
+
+        self.api.checkout.Session.expire.side_effect = webhook
+        self.flow.checkout(self.flow.quote(123, "sub_12"), replace=offer)
+        self.assertFalse(self.query("SELECT 1 FROM message_delivery_events"))
+        self.api.checkout.Session.create.assert_called_once()
 
     def historical_customer(self):
         self.query("UPDATE users SET stripe_customer_id='cus_test', first_payment_done=true")
