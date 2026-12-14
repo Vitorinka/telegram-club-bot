@@ -8549,8 +8549,20 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
             campaign.checkout.assert_not_called()
             self.assertEqual(state.states, [self.main.NewMeStates.choose])
             self.assertEqual(state.set_data.await_args.args[0]["uid"], message.from_user.id)
-            self.assertIn("204 €", message.answers[0][0])
-            self.assertIn("348,50 €", message.answers[0][0])
+            text, options = message.answers[0]
+            self.assertEqual(options["parse_mode"], "HTML")
+            self.assertTrue(text.startswith("🎁 <b>Ваш новогодний подарок уже здесь!</b>\n\n"))
+            self.assertIn("<b>скидку 15% на абонемент в клуб 🤍</b>", text)
+            self.assertIn("✨ <b>6 месяцев вместе</b>\n<s>240 €</s> → <b>204 €</b>\nВы экономите 36 €", text)
+            self.assertIn("✨ <b>12 месяцев вместе</b>\n<s>410 €</s> → <b>348,50 €</b>\nВы экономите 61,50 €", text)
+            self.assertIn("С любовью,\nНаталия 🤍\n\n<i>Предложение действует до 31 декабря 2026 года", text)
+            self.assertTrue(text.endswith("Промокод можно использовать один раз.</i>"))
+            nonce = state.set_data.await_args.args[0]["nonce"]
+            rows = options["reply_markup"].inline_keyboard
+            self.assertEqual([[(b.text, b.callback_data) for b in row] for row in rows], [
+                [("🤍 6 месяцев — 204 €", f"nm:{nonce}:sub_6")],
+                [("🤍 12 месяцев — 348,50 €", f"nm:{nonce}:sub_12")],
+            ])
         with patch.dict(os.environ, NEWME27_ENABLED="false"), patch.object(self.main, "newme_campaign") as factory:
             await handler.callback(message, state)
             factory.assert_not_called()

@@ -422,7 +422,7 @@ class CampaignTests(unittest.TestCase):
         message, tap, rows = self.switch_dialog("sub_1")
         tap(rows[0][0].callback_data)
         options = message.answer.await_args.kwargs["reply_markup"].inline_keyboard
-        self.assertEqual([r[0].text for r in options], ["6 месяцев", "12 месяцев"])
+        self.assertEqual([r[0].text for r in options], ["🤍 6 месяцев — 204 €", "🤍 12 месяцев — 348,50 €"])
         tap(options[0][0].callback_data)
         self.api.checkout.Session.expire.assert_not_called()
         tap(message.edit_text.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data)

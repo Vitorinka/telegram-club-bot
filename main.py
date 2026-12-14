@@ -11450,18 +11450,38 @@ async def newme_code(message: types.Message, state: FSMContext):
 
 
 async def show_newme_tariffs(message, state, campaign, uid, replace=None):
-    labels = []
+    sections = []
+    labels = {}
     for code in newme27.DAYS:
         _, original, total = await asyncio.to_thread(campaign.price, code)
-        labels.append(f"{newme27.LABEL[code]}: {newme27.format_eur(original)} → "
-                      f"{newme27.format_eur(total)}, экономия {newme27.format_eur(original-total)}")
+        savings = original - total
+        if not sections:
+            sections.append(
+                "🎁 <b>Ваш новогодний подарок уже здесь!</b>\n\n"
+                "Пусть в новом году будет больше времени для себя, движения в удовольствие и заботы о своём теле.\n\n"
+                "А я хочу сделать этот путь чуточку приятнее и подарить вам "
+                f"<b>скидку {savings / original:.0%} на абонемент в клуб 🤍</b>"
+            )
+        term = newme27.LABEL[code]
+        price = newme27.format_eur(total)
+        sections.append(
+            f"✨ <b>{term} вместе</b>\n"
+            f"<s>{newme27.format_eur(original)}</s> → <b>{price}</b>\n"
+            f"Вы экономите {newme27.format_eur(savings)}"
+        )
+        labels[code] = f"🤍 {term} — {price}"
+    sections.append(
+        "Буду рада провести этот год вместе с вами!\n\n"
+        "С любовью,\nНаталия 🤍\n\n"
+        "<i>Предложение действует до 31 декабря 2026 года включительно по московскому времени. "
+        "Промокод можно использовать один раз.</i>"
+    )
     nonce = secrets.token_hex(8)
     await state.set_data({"nonce": nonce, "uid": uid, "replace": replace})
     await state.set_state(NewMeStates.choose)
-    await message.answer("NEWME27: скидка 15% на одну покупку до 31.12.2026 включительно (МСК).\n"
-                         + "\n".join(labels), reply_markup=inline_keyboard([
+    await message.answer("\n\n".join(sections), parse_mode="HTML", reply_markup=inline_keyboard([
         [InlineKeyboardButton(text=label, callback_data=f"nm:{nonce}:{code}")]
-        for code, label in newme27.LABEL.items()
+        for code, label in labels.items()
     ]))
 
 
