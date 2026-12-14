@@ -11331,6 +11331,7 @@ def apply_newme_access(cur, row):
     uid, q = row["telegram_id"], row["quote"]
     expiry, sub, customer = row["new_expiry"], row["subscription_id"], row["customer_id"]
     u = newme27.user(cur, uid, True)
+    newme27.check_renewal(u, q)
     newme27.require(u["stripe_subscription_id"] in (q["pointer"], sub)
                     and u["stripe_customer_id"] in (None, customer), "identity_changed")
     newme27.require(not u["paid"] or not u["expiry_date"] or u["expiry_date"] <=

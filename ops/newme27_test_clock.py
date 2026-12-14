@@ -14,6 +14,15 @@ def check(ok, stage):
         raise RuntimeError(stage)
 
 
+def check_isolation():
+    # This account has previously had a test endpoint pointing to the live bot.
+    endpoints = stripe.WebhookEndpoint.list(limit=100).auto_paging_iter()
+    check(
+        all(w.livemode is False and w.status == "disabled" for w in endpoints),
+        "Use an isolated sandbox without enabled webhooks for the clock simulation",
+    )
+
+
 def advance(clock, target, months):
     # Keep each jump below two billing intervals.
     while clock.frozen_time < target:
@@ -42,6 +51,7 @@ def sandbox_price(months):
 
 
 def check_cycle(price, months, days, *, new=False, disabled=False):
+    check_isolation()
     clock = stripe.test_helpers.TestClock.create(
         frozen_time=int(time.time()), name="NEWME27 anchor test"
     )

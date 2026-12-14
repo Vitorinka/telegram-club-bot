@@ -127,6 +127,11 @@ def lock_user(cur, uid):
     cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"checkout:{uid}",))
 
 
+def check_renewal(u, q):
+    if q["sub"]:
+        require(bool(u["auto_renew"]) == q["renew"], "renewal_changed")
+
+
 def description(q):
     projected = date(extended(now(), datetime.utcfromtimestamp(q["base"]), q["tariff"]))
     text = [
@@ -446,7 +451,19 @@ class Campaign:
         if order["state"] not in ("creating", "open", "capturing", "paid"):
             return
         try:
-            if order["state"] != "paid":
+            if order["state"] == "paid":
+                # The refund webhook may be delayed while we recover a captured order.
+                intent = self.stripe.PaymentIntent.retrieve(order["payment_id"])
+                require(
+                    identifier(intent) == order["payment_id"]
+                    and identifier(val(intent, "customer")) == order["customer_id"]
+                    and val(intent, "metadata", "order_id") == key
+                    and val(intent, "currency") == "eur",
+                    "payment_changed",
+                )
+                if not self.captured_charge(order, intent, order["payment_id"]):
+                    return
+            else:
                 order = self.collect(order)
             if order:
                 self.sync(order)
@@ -518,20 +535,9 @@ class Campaign:
             intent = self.stripe.PaymentIntent.capture(pi, idempotency_key="newme27:capture:" + key)
         if val(intent, "status") == "processing":
             return None
-        require(
-            identifier(intent) == pi
-            and val(intent, "status") == "succeeded"
-            and val(intent, "amount_received") == q["total"]
-        )
-        charge = self.stripe.Charge.retrieve(identifier(val(intent, "latest_charge")))
-        require(
-            identifier(charge) == identifier(val(intent, "latest_charge"))
-            and val(charge, "paid")
-            and val(charge, "captured")
-            and not val(charge, "amount_refunded")
-            and identifier(val(charge, "payment_intent")) == pi,
-            "charge_review",
-        )
+        charge = self.captured_charge(order, intent, pi)
+        if not charge:
+            return None
         # Charge.created can be the time of the card hold, not the capture.
         if not val(charge, "balance_transaction"):
             raise RuntimeError("capture_not_settled")
@@ -549,11 +555,36 @@ class Campaign:
             new_expiry=target,
         )
 
+    def captured_charge(self, order, intent, pi):
+        require(
+            identifier(intent) == pi
+            and val(intent, "status") == "succeeded"
+            and val(intent, "amount_received") == order["total_minor"]
+            and identifier(val(intent, "latest_charge")),
+            "payment_changed",
+        )
+        charge = self.stripe.Charge.retrieve(identifier(val(intent, "latest_charge")))
+        require(
+            identifier(charge) == identifier(val(intent, "latest_charge"))
+            and val(charge, "paid")
+            and val(charge, "captured")
+            and identifier(val(charge, "payment_intent")) == pi,
+            "charge_review",
+        )
+        if val(charge, "amount_refunded") or val(charge, "refunded"):
+            self.transition(
+                order["order_id"], ("open", "capturing", "paid"), "refund_review",
+                payment_id=pi, review_reason="payment_refunded",
+            )
+            return None
+        return charge
+
     def sync(self, order):
         key, q = order["order_id"], order["quote"]
         customer, target = order["customer_id"], order["new_expiry"]
         with self.transaction() as cur:
             u = user(cur, q["uid"], True)
+            check_renewal(u, q)
             require(
                 u["stripe_subscription_id"] == q["pointer"]
                 and u["stripe_customer_id"] in (None, customer)

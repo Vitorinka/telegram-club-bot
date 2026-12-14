@@ -10,7 +10,7 @@ from unittest.mock import patch, Mock, AsyncMock
 
 import newme27 as promo
 from checkout_safety import claim_checkout_session_record
-from db_migrations import run_migrations
+from db_migrations import MigrationError, migration_schema_matches, run_migrations
 from tests.test_newme27 import price, subscription, NOW, END
 from tests.test_postgres_migrations_integration import create_temp_db, drop_temp_db, import_main, connect
 
@@ -383,6 +383,48 @@ class CampaignTests(unittest.TestCase):
         self.flow.process(self.key)
         self.assertEqual(self.query("SELECT state FROM newme27_orders"), [("refund_review",)])
         self.assertEqual(self.query("SELECT paid FROM users"), [(True,)])
+
+    def test_paid_retry_after_refund_without_webhook_does_not_subscribe(self):
+        self.order(renew=True)
+        with patch.object(self.flow, "sync", side_effect=TimeoutError), self.assertRaises(TimeoutError):
+            self.flow.process(self.key)
+        self.charge["amount_refunded"] = self.intent["amount"]
+        self.flow.process(self.key)
+        self.assertEqual(self.flow.load(self.key)["state"], "refund_review")
+        self.assertEqual(self.query("SELECT paid FROM users"), [(False,)])
+        self.api.Subscription.create.assert_not_called()
+        self.api.PaymentIntent.capture.assert_called_once()
+
+    def test_cancellation_between_stripe_sync_and_local_commit_is_preserved(self):
+        self.active("sub_1")
+        self.order()
+
+        def cancel_during_read(*args, **kwargs):
+            if self.live[0]["status"] == "trialing":
+                self.query("UPDATE users SET auto_renew=FALSE")
+            return self.live[0]
+
+        self.api.Subscription.retrieve.side_effect = cancel_during_read
+        self.flow.process(self.key)
+        self.assertEqual(self.query("SELECT auto_renew, expiry_date FROM users"), [(False, END)])
+        self.assertEqual(self.flow.load(self.key)["state"], "review")
+        self.api.Subscription.create.assert_not_called()
+
+    def test_migration_rejects_non_unique_or_wrong_order_guard(self):
+        with self.flow.transaction() as cur:
+            self.assertTrue(migration_schema_matches(cur, "0040_newme27"))
+        for unique, predicate in [
+            ("", "state NOT IN ('expired','cancelled')"),
+            ("UNIQUE", "state='applied'"),
+        ]:
+            self.query("DROP INDEX newme27_one_order_per_user")
+            self.query(
+                f"CREATE {unique} INDEX newme27_one_order_per_user ON newme27_orders(telegram_id) WHERE {predicate}"
+            )
+            with self.flow.transaction() as cur:
+                self.assertFalse(migration_schema_matches(cur, "0040_newme27"))
+            with self.assertRaises(MigrationError):
+                run_migrations(self.conn)
 
     def test_owner_only_cancel_before_capture(self):
         self.flow.checkout(self.flow.quote(123, "sub_6"))

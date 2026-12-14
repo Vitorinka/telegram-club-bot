@@ -1,9 +1,11 @@
 import os
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 from datetime import datetime, timedelta
 
 import newme27 as promo
+from ops import newme27_test_clock as clocks
 
 NOW = datetime(2026, 12, 14, 8)
 END = datetime(2027, 9, 15, 8)
@@ -35,6 +37,14 @@ def subscription(code="sub_1", cancel=False):
 
 
 class PromoTests(unittest.TestCase):
+    def test_clock_refuses_enabled_test_endpoint_before_writes(self):
+        with patch.object(clocks, "stripe") as sdk:
+            endpoint = sdk.WebhookEndpoint.list.return_value
+            endpoint.auto_paging_iter.return_value = [SimpleNamespace(livemode=False, status="enabled")]
+            with self.assertRaisesRegex(RuntimeError, "isolated sandbox"):
+                clocks.check_cycle(None, 1, 180)
+            sdk.test_helpers.TestClock.create.assert_not_called()
+
     def test_deadline_and_kill_switch(self):
         with patch.dict(os.environ, NEWME27_ENABLED="true"):
             self.assertTrue(promo.valid(" NEWME27 ", promo.END - timedelta(microseconds=1)))
