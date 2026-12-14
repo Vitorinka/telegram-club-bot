@@ -2102,6 +2102,12 @@ async def generate_invite_link():
         logging.error(f"Ошибка создания ссылки: {e}")
         return None
 
+def subscription_keyboard(rows):
+    if newme27.enabled():
+        rows = [*rows, [InlineKeyboardButton(text=newme27.BUTTON, callback_data="newme_start")]]
+    return inline_keyboard(rows) if rows else None
+
+
 def get_tariffs_keyboard(show_trial=True):
     rows = []
     if show_trial:
@@ -2111,7 +2117,7 @@ def get_tariffs_keyboard(show_trial=True):
         [InlineKeyboardButton(text="💳 6 месяцев", callback_data="sub_6")],
         [InlineKeyboardButton(text="💳 12 месяцев", callback_data="sub_12")],
     ])
-    return inline_keyboard(rows)
+    return subscription_keyboard(rows)
 
 def get_cancel_subscription_keyboard():
     return inline_keyboard([[
@@ -11386,14 +11392,25 @@ async def newme_error(message, error):
 
 @router.message(F.chat.type == "private", F.text == newme27.BUTTON, StateFilter("*"))
 async def newme_start(message: types.Message, state: FSMContext):
-    await state.clear()
+    await prompt_newme_code(message, state, message.from_user.id)
+
+
+@router.callback_query(F.data == "newme_start", F.message.chat.type == "private", StateFilter("*"))
+async def newme_inline_start(callback: types.CallbackQuery, state: FSMContext):
+    await callback.answer()
+    await prompt_newme_code(callback.message, state, callback.from_user.id)
+
+
+async def prompt_newme_code(message, state, user_id):
     if not newme27.enabled():
-        await message.answer("Акция недоступна.", reply_markup=get_main_keyboard(message.from_user.id))
+        await message.answer("Акция недоступна.", reply_markup=get_main_keyboard(user_id))
         return
+    await state.clear()
     await state.set_state(NewMeStates.code)
     await message.answer("Введите промокод или /cancel для отмены.")
 
 
+@router.message(F.chat.type == "private", F.text.strip().upper() == "NEWME27", StateFilter("*"))
 @router.message(F.chat.type == "private", F.text, StateFilter(NewMeStates.code))
 async def newme_code(message: types.Message, state: FSMContext):
     if not newme27.valid(message.text):
@@ -11402,6 +11419,8 @@ async def newme_code(message: types.Message, state: FSMContext):
     uid = message.from_user.id
     campaign = newme_campaign()
     try:
+        # A direct code can be the first message, before /start creates the profile.
+        await asyncio.to_thread(save_telegram_user_profile, message.from_user)
         current = await asyncio.to_thread(campaign.current, uid)
         if current:
             if current["state"] == "open":
@@ -11522,7 +11541,7 @@ def get_main_keyboard(telegram_id=None):
         [KeyboardButton(text="🎁 Подарить доступ в клуб")],
     ]
     if newme27.enabled():
-        rows.append([KeyboardButton(text=newme27.BUTTON)])
+        rows.insert(0, [KeyboardButton(text=newme27.BUTTON)])
     if telegram_id is not None and int(telegram_id) in ADMIN_IDS:
         rows.append([KeyboardButton(text="🛠 Управление подарками")])
         rows.append([KeyboardButton(text="📅 Управление расписанием")])
@@ -14548,7 +14567,7 @@ async def subscription_management(callback: types.CallbackQuery):
         ])
     await callback.message.answer(
         "\n".join(lines),
-        reply_markup=inline_keyboard(keyboard) if keyboard else None,
+        reply_markup=subscription_keyboard(keyboard),
     )
     await callback.answer()
 
@@ -14667,7 +14686,7 @@ async def profile(message: types.Message):
         keyboard_rows = []
 
         if not user:
-            kb = inline_keyboard([[
+            kb = subscription_keyboard([[
                 InlineKeyboardButton(text="💳 Выбрать тариф", callback_data="retry_payment")
             ]])
             await message.answer(
@@ -14721,7 +14740,7 @@ async def profile(message: types.Message):
             "Вы можете управлять доступом ниже."
         )
 
-        await message.answer(text, reply_markup=inline_keyboard(keyboard_rows))
+        await message.answer(text, reply_markup=subscription_keyboard(keyboard_rows))
 
     except Exception as e:
         logging.error(f"Ошибка profile: {e}")

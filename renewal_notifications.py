@@ -94,9 +94,12 @@ def validate_price_for_terms(price, tariff_code, expected_price_id=None):
         raise RenewalNotificationError("stripe_price_amount_mismatch")
     recurring = value(price, "recurring")
     interval = value(recurring, "interval")
-    interval_count = int(value(recurring, "interval_count") or 1)
+    interval_count = value(recurring, "interval_count")
     expected_months = {"sub_1": 1, "sub_6": 6, "sub_12": 12}[tariff_code]
-    if interval != "month" or interval_count != expected_months:
+    if type(interval_count) is not int or not (
+        (interval == "month" and interval_count == expected_months)
+        or (tariff_code == "sub_12" and interval == "year" and interval_count == 1)
+    ):
         raise RenewalNotificationError("stripe_price_interval_mismatch")
     return True
 

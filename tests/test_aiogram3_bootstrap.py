@@ -3156,8 +3156,8 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(closed_during_reply, [True])
 
     async def test_handlers_are_registered_on_native_aiogram3_router(self):
-        self.assertEqual(len(self.main.router.message.handlers), 80)
-        self.assertEqual(len(self.main.router.callback_query.handlers), 47)
+        self.assertEqual(len(self.main.router.message.handlers), 81)
+        self.assertEqual(len(self.main.router.callback_query.handlers), 48)
 
     async def test_ast_handler_inventory_matches_expected_commands_and_callbacks(self):
         source = Path(self.main.__file__).read_text()
@@ -3188,10 +3188,10 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
                     callback_handlers.append(node.name)
                     callback_filters.append(text)
 
-        self.assertEqual(len(message_handlers), 80)
-        self.assertEqual(len(callback_handlers), 47)
+        self.assertEqual(len(message_handlers), 81)
+        self.assertEqual(len(callback_handlers), 48)
         self.assertTrue({"newme_start", "newme_code"}.issubset(message_handlers))
-        self.assertTrue({"newme_select", "newme_stats", "newme_cancel"}.issubset(callback_handlers))
+        self.assertTrue({"newme_select", "newme_stats", "newme_cancel", "newme_inline_start"}.issubset(callback_handlers))
         self.assertEqual(
             commands,
             [
@@ -3233,7 +3233,7 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
             "confirm_promo", "cancel_promo", "feedback_join", "feedback_question",
             "feedback_think", "to_desc", "to_rules", "to_choice", "retry_payment",
             "back_to_tariffs", "cancel_subscription", "subscription_management", "show_renew_options",
-            "continue_onboarding_after_free_lesson",
+            "continue_onboarding_after_free_lesson", "newme_start",
         }
         prefix_covered = {"sub_trial", "sub_1", "sub_6", "sub_12", "admin_menu:back"}
         self.assertTrue(exact.issubset(callback_values))
@@ -8440,6 +8440,100 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params, (777,))
         self.assertEqual(message.answers[0][0], "У вас пока нет подарочных сертификатов.")
 
+    @patch.dict(os.environ, NEWME27_ENABLED="true")
+    async def test_newme_entry_points_follow_campaign_cutoff(self):
+        promo = self.main.newme27
+        expiry = datetime(2027, 5, 1)
+        for at, active in ((promo.END - timedelta(seconds=1), True), (promo.END, False)):
+            with self.subTest(at=at), patch.object(promo, "now", return_value=at):
+                labels = [r[0].text for r in self.main.get_main_keyboard().keyboard]
+                self.assertEqual(labels.count(promo.BUTTON), int(active))
+                self.assertEqual(labels[int(active)], "🧘 Бесплатный урок")
+                if active:
+                    self.assertEqual(labels[0], promo.BUTTON)
+
+                def check_button(markup):
+                    rows = markup.inline_keyboard if markup else []
+                    self.assertEqual(sum(b.callback_data == "newme_start" for row in rows for b in row), int(active))
+                    if active:
+                        self.assertEqual(rows[-1][0].text, promo.BUTTON)
+                        self.assertEqual(rows[-1][0].callback_data, "newme_start")
+
+                for trial in (False, True):
+                    kb = self.main.get_tariffs_keyboard(show_trial=trial)
+                    check_button(kb)
+                    self.assertEqual(kb.inline_keyboard[-1-int(active)][0].callback_data, "sub_12")
+                for row in (None, (True, expiry, "sub_active", False, None, True, False)):
+                    message = FakeMessage()
+                    with patch.object(self.main, "get_db_conn", return_value=FakeConnection(fetches=[row])):
+                        await self.main.profile(message)
+                    check_button(message.answers[0][1]["reply_markup"])
+                for renew in (False, True):
+                    callback = FakeCallback()
+                    conn = FakeConnection(fetches=[("sub_active", renew, expiry)])
+                    with patch.object(self.main, "get_db_conn", return_value=conn), patch.object(
+                        self.main, "retrieve_renewal_warning_snapshot", new=AsyncMock(
+                            return_value=dict(amount_minor=5000, currency="eur", billing_at=expiry)
+                        ),
+                    ):
+                        await self.main.subscription_management(callback)
+                    check_button(callback.message.answers[0][1]["reply_markup"])
+
+    @patch.dict(os.environ, NEWME27_ENABLED="true")
+    async def test_newme_inline_prompt_and_expired_callback(self):
+        promo = self.main.newme27
+        callback = FakeCallback()
+        callback.data = "newme_start"
+        state = FakeState()
+        handler = next(h for h in self.main.router.callback_query.handlers
+                       if h.callback is self.main.newme_inline_start)
+        with patch.object(promo, "now", return_value=promo.END - timedelta(seconds=5)):
+            self.assertTrue((await handler.check(callback, raw_state=None))[0])
+            await handler.callback(callback, state)
+            self.assertEqual(state.states, [self.main.NewMeStates.code])
+        with patch.object(promo, "now", return_value=promo.END):
+            stale = FakeState()
+            await handler.callback(callback, stale)
+            self.assertFalse(stale.states)
+            self.assertIn("недоступна", callback.message.answers[-1][0])
+        callback.message.chat.type = "group"
+        self.assertFalse((await handler.check(callback, raw_state=None))[0])
+
+    @patch.dict(os.environ, NEWME27_ENABLED="true")
+    async def test_newme_direct_private_code_without_prompt(self):
+        promo = self.main.newme27
+        message = FakeMessage()
+        message.text = " newme27 "
+        state = FakeState()
+        state.set_data = AsyncMock()
+        handlers = [h for h in self.main.router.message.handlers if h.callback is self.main.newme_code]
+        matched = [h for h in handlers if (await h.check(message, raw_state=None))[0]]
+        self.assertEqual(len(matched), 1)
+        handler = matched[0]
+        with patch.object(self.main, "newme_campaign") as factory, patch.object(
+            self.main, "save_telegram_user_profile"
+        ) as profile, patch.object(promo, "now", return_value=promo.END - timedelta(seconds=1)):
+            campaign = factory.return_value
+            campaign.current.return_value = None
+            campaign.price.side_effect = [("six", 24000, 20400), ("year", 41000, 34850)]
+            await handler.callback(message, state)
+            profile.assert_called_once_with(message.from_user)
+            campaign.current.assert_called_once_with(message.from_user.id)
+            campaign.checkout.assert_not_called()
+            self.assertEqual(state.states, [self.main.NewMeStates.choose])
+            self.assertEqual(state.set_data.await_args.args[0]["uid"], message.from_user.id)
+            self.assertIn("204 €", message.answers[0][0])
+            self.assertIn("348,50 €", message.answers[0][0])
+        with patch.dict(os.environ, NEWME27_ENABLED="false"), patch.object(self.main, "newme_campaign") as factory:
+            await handler.callback(message, state)
+            factory.assert_not_called()
+        message.chat.type = "group"
+        self.assertFalse((await handler.check(message, raw_state=None))[0])
+        message.chat.type = "private"
+        message.text = "NEWME27x"
+        self.assertFalse((await handler.check(message, raw_state=None))[0])
+
+    @patch.dict(os.environ, NEWME27_ENABLED="false")
     async def test_inline_keyboards_keep_expected_callback_data_and_urls(self):
         tariffs = self.main.get_tariffs_keyboard(show_trial=True)
         self.assertEqual(

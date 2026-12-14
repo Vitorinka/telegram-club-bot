@@ -195,6 +195,50 @@ class RenewalNotificationSchedulingTests(unittest.IsolatedAsyncioTestCase):
             if key != self.key:
                 raise AssertionError("unexpected storage key")
 
+    async def test_recurring_live_intervals_show_terms_and_revalidate_before_checkout(self):
+        for months, amount, interval, count in (
+            (1, 5000, "month", 1), (6, 24000, "month", 6),
+            (12, 41000, "year", 1), (12, 41000, "month", 12),
+        ):
+            code = f"sub_{months}"
+            price = self.price(amount, f"price_{months}m")
+            price.recurring = SimpleNamespace(interval=interval, interval_count=count)
+            callback, state = self.callback(code), self.State()
+            with self.subTest(code=code, interval=interval), patch.object(
+                main.stripe.Price, "retrieve", return_value=price
+            ) as retrieve, patch.object(main, "process_payment", AsyncMock()) as process:
+                await main.show_recurring_payment_terms(callback, state)
+                terms = callback.message.answer.await_args
+                self.assertIn(f"{amount // 100} €", terms.args[0])
+                process.assert_not_awaited()
+                data = terms.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+                await main.confirm_recurring_payment(self.callback(data), state)
+                process.assert_awaited_once()
+                self.assertEqual(retrieve.call_count, 2)
+
+    async def test_year_price_rejects_mismatches_and_changed_confirmation(self):
+        price = self.price(41000, "price_12m")
+        for interval, count in (("year", 2), ("year", None), ("year", 0), ("month", 1), ("week", 52)):
+            price.recurring = SimpleNamespace(interval=interval, interval_count=count)
+            with self.assertRaisesRegex(RenewalNotificationError, "interval_mismatch"):
+                recurring_price_snapshot(price, "sub_12", price.id)
+        price.recurring = SimpleNamespace(interval="year", interval_count=1)
+        for months, amount in ((1, 5000), (6, 24000)):
+            other = self.price(amount, f"price_{months}m")
+            other.recurring = price.recurring
+            with self.assertRaisesRegex(RenewalNotificationError, "interval_mismatch"):
+                recurring_price_snapshot(other, f"sub_{months}", other.id)
+        callback, state = self.callback("sub_12"), self.State()
+        with patch.object(main.stripe.Price, "retrieve", return_value=price), patch.object(
+            main, "process_payment", AsyncMock()
+        ) as process:
+            await main.show_recurring_payment_terms(callback, state)
+            data = callback.message.answer.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+            price.recurring = SimpleNamespace(interval="month", interval_count=12)
+            await main.confirm_recurring_payment(self.callback(data), state)
+            process.assert_not_awaited()
+
+    @patch.dict(os.environ, NEWME27_ENABLED="false")
     async def test_tariff_buttons_do_not_claim_unverified_amounts(self):
         keyboard = main.get_tariffs_keyboard(show_trial=False)
         labels = [row[0].text for row in keyboard.inline_keyboard]
