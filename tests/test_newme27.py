@@ -1,0 +1,80 @@
+import os
+import unittest
+from unittest.mock import patch
+from datetime import datetime, timedelta
+
+import newme27 as promo
+
+NOW = datetime(2026, 12, 14, 8)
+END = datetime(2027, 9, 15, 8)
+
+
+def price(code):
+    return dict(
+        id="price_" + code,
+        active=True,
+        currency="eur",
+        type="recurring",
+        recurring={"interval": "month", "interval_count": int(code[4:])},
+        unit_amount={"sub_1": 5000, "sub_6": 24000, "sub_12": 41000}[code],
+    )
+
+
+def subscription(code="sub_1", cancel=False):
+    return dict(
+        id="sub_test",
+        customer="cus_test",
+        status="active",
+        cancel_at_period_end=cancel,
+        collection_method="charge_automatically",
+        items={
+            "data": [{"price": price(code), "quantity": 1, "current_period_end": promo.seconds(END)}]
+        },
+        latest_invoice={"status": "paid"},
+    )
+
+
+class PromoTests(unittest.TestCase):
+    def test_deadline_and_kill_switch(self):
+        with patch.dict(os.environ, NEWME27_ENABLED="true"):
+            self.assertTrue(promo.valid(" NEWME27 ", promo.END - timedelta(microseconds=1)))
+            self.assertFalse(promo.valid("NEWME27", datetime(2026, 12, 31, 21)))
+            self.assertFalse(promo.valid("NEWME", NOW))
+        with patch.dict(os.environ, NEWME27_ENABLED="false"):
+            self.assertFalse(promo.valid("NEWME27", NOW))
+
+    def test_new_and_returning(self):
+        for code, days, amount in [("sub_6", 180, 20400), ("sub_12", 365, 34850)]:
+            self.assertEqual(promo.discounted(price(code), code), amount)
+            self.assertEqual(promo.extended(NOW, None, code), NOW + timedelta(days=days))
+            self.assertEqual(
+                promo.extended(NOW, NOW - timedelta(days=2), code), NOW + timedelta(days=days)
+            )
+
+    def test_invalid_tariffs_and_price(self):
+        for code in ("sub_trial", "sub_1", "unknown"):
+            with self.assertRaises(promo.Unsafe):
+                promo.discounted(price("sub_6"), code)
+        with self.assertRaises(promo.Unsafe):
+            promo.discounted(dict(price("sub_6"), currency="usd"), "sub_6")
+
+    def test_renewal_preserves_old_price_and_moves_anchor(self):
+        for old, code, days in [
+            ("sub_1", "sub_6", 180),
+            ("sub_12", "sub_12", 365),
+            ("sub_12", "sub_6", 180),
+        ]:
+            current = subscription(old)
+            args = promo.move_args("order", promo.extended(NOW, END, code), current)
+            self.assertEqual(args["trial_end"], promo.seconds(END + timedelta(days=days)))
+            self.assertEqual(args["proration_behavior"], "none")
+            self.assertNotIn("items", args)
+            self.assertNotIn("cancel_at_period_end", args)
+            self.assertNotIn("discounts", args)
+
+    def test_cancellation_not_reenabled(self):
+        args = promo.move_args("order", END, subscription(cancel=True))
+        self.assertTrue(args["cancel_at_period_end"])
+
+    def test_expiry_from_longer_paid_access(self):
+        self.assertEqual(promo.extended(NOW, END, "sub_12"), END + timedelta(days=365))

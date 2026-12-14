@@ -37,13 +37,21 @@ def claim_checkout_session_record(
     )
     cur.execute(
         """
-        SELECT id, stripe_session_id, checkout_url, status, expires_at, idempotency_key, created_at
-        FROM checkout_sessions
-        WHERE telegram_id = %s
-          AND status = 'payment_pending'
-        FOR UPDATE
+        WITH pending AS (
+            SELECT id, stripe_session_id, checkout_url, status, expires_at, idempotency_key, created_at
+            FROM checkout_sessions
+            WHERE telegram_id = %s AND status = 'payment_pending'
+            FOR UPDATE
+        )
+        SELECT * FROM pending
+        UNION ALL
+        SELECT NULL, NULL, NULL, 'payment_pending', NULL, NULL, created_at
+        FROM newme27_orders
+        WHERE telegram_id = %s AND (state IN ('creating','open','capturing','paid','review')
+          OR (state IN ('applied','refund_review') AND new_expiry > NOW()))
+        LIMIT 1
         """,
-        (int(telegram_id),),
+        (int(telegram_id), int(telegram_id)),
     )
     pending_row = cur.fetchone()
     if pending_row:

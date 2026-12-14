@@ -11,6 +11,7 @@ import re
 import secrets
 import shutil
 import stripe
+import newme27
 import psycopg2
 import uuid
 from psycopg2 import pool as psycopg2_pool
@@ -7810,7 +7811,10 @@ def fetch_subscription_removal_user(telegram_id):
                 payment_failed_at,
                 grace_period_end,
                 auto_renew,
-                stripe_customer_id
+                stripe_customer_id,
+                EXISTS (SELECT 1 FROM newme27_orders o WHERE o.telegram_id=users.telegram_id
+                        AND (o.state IN ('capturing','paid') OR
+                             (o.state='review' AND o.paid_at IS NOT NULL AND o.new_expiry > NOW())))
             FROM users
             WHERE telegram_id = %s
         """, (int(telegram_id),))
@@ -9787,6 +9791,12 @@ async def ban_user_logic(telegram_id, cur=None):
     user = fetch_subscription_removal_user(telegram_id)
     removal_context = fetch_subscription_removal_context(telegram_id)
 
+    if user and len(user) == 9:
+        if user[-1]:
+            mark_owned("superseded", "newme27_settlement_pending")
+            return "superseded"
+        user = user[:-1]
+
     if not user:
         logging.warning(
             "USER_REMOVE_SKIPPED_SAFETY_CHECK: telegram_id=%s, reason=%s, paid=%s, "
@@ -11302,6 +11312,201 @@ async def promo_cancel(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.answer()
 
+class NewMeStates(StatesGroup):
+    code = State()
+    choose = State()
+    confirm = State()
+
+
+def newme_review(cur, row):
+    enqueue_stripe_admin_message(
+        cur, row["order_id"], "newme27_review",
+        f"NEWME27: требуется сверка. Пользователь {row['telegram_id']}, "
+        f"заказ {row['order_id']}, причина: {row['review_reason']}.",
+        severity="CRITICAL", category="newme27_review", safe_ref=row["order_id"],
+    )
+
+
+def apply_newme_access(cur, row):
+    uid, q = row["telegram_id"], row["quote"]
+    expiry, sub, customer = row["new_expiry"], row["subscription_id"], row["customer_id"]
+    u = newme27.user(cur, uid, True)
+    newme27.require(u["stripe_subscription_id"] in (q["pointer"], sub)
+                    and u["stripe_customer_id"] in (None, customer), "identity_changed")
+    newme27.require(not u["paid"] or not u["expiry_date"] or u["expiry_date"] <=
+                    datetime.utcfromtimestamp(q["base"]) or u["expiry_date"] == expiry, "access_changed")
+    assert_stripe_identity_available(cur, uid, customer, sub, source="newme27")
+    cur.execute("""
+        UPDATE users SET paid=TRUE, expiry_date=%s, first_payment_done=TRUE, reminder_sent=FALSE,
+            stripe_subscription_id=%s, stripe_customer_id=%s, auto_renew=%s,
+            payment_failed=FALSE, payment_failed_at=NULL, grace_period_end=NULL,
+            last_payment_succeeded_at=GREATEST(last_payment_succeeded_at,%s)
+        WHERE telegram_id=%s
+    """, (expiry, sub, customer, q["renew"], row["paid_at"], uid))
+    if sub:
+        upsert_stripe_link(cur, uid, customer, sub, status="trialing", current_period_end=expiry,
+                           is_active=True, source="newme27")
+    event = "newme27:" + row["order_id"]
+    insert_payment_event(
+        cur, event, "newme27.prepaid", "succeeded", telegram_id=uid,
+        checkout_session_id=row["session_id"], stripe_customer_id=customer,
+        stripe_subscription_id=sub, payment_kind="initial_subscription" if q["kind"] == "new" else "recurring",
+        billing_reason="newme27_prepaid", tariff_code=q["tariff"], amount_paid=q["total"],
+        amount_due=q["total"], currency="eur", created_at=row["paid_at"],
+        period_start=expiry-timedelta(days=newme27.DAYS[q["tariff"]]), period_end=expiry,
+    )
+    record_access_event_cur(cur, uid, "newme27_prepaid", "newme27", row["previous_expiry"], expiry, event, sub)
+    enqueue_stripe_user_message(
+        cur, event, uid, "newme27_paid",
+        f"Оплата NEWME27 принята. Доступ в клуб до {newme27.date(expiry)}.",
+        keyboard_kind="subscription_management" if sub else None,
+    )
+    enqueue_automatic_membership_repair(cur, uid, expiry, ACCESS_RESTORE_SOURCE_AUTO_SYNC)
+
+
+def newme_campaign():
+    return newme27.Campaign(get_db_conn, stripe, apply_newme_access, newme_review, assert_stripe_identity_available)
+
+
+async def newme_error(message, error):
+    reason = str(error) if isinstance(error, newme27.Unsafe) else "unavailable"
+    logging.warning("NEWME27_CHECKOUT_STOP: category=%s", type(error).__name__)
+    text = {
+        "ended": "Акция завершена или отключена.",
+        "reserved": "Промокод уже использован или есть незавершённый заказ. Проверьте прежнюю ссылку или напишите администратору.",
+        "ordinary": "У вас есть незавершённая оплата. Дождитесь её завершения или истечения ссылки.",
+        "near_renewal": "До регулярного списания менее суток. Дождитесь результата продления, чтобы избежать двойной оплаты.",
+        "changed": "Условия изменились. Введите промокод заново.",
+    }.get(reason, "Не удалось безопасно подтвердить условия. Не оплачивайте повторно, обратитесь к администратору.")
+    await message.answer(text)
+
+
+@router.message(F.chat.type == "private", F.text == newme27.BUTTON, StateFilter("*"))
+async def newme_start(message: types.Message, state: FSMContext):
+    await state.clear()
+    if not newme27.enabled():
+        await message.answer("Акция недоступна.", reply_markup=get_main_keyboard(message.from_user.id))
+        return
+    await state.set_state(NewMeStates.code)
+    await message.answer("Введите промокод или /cancel для отмены.")
+
+
+@router.message(F.chat.type == "private", F.text, StateFilter(NewMeStates.code))
+async def newme_code(message: types.Message, state: FSMContext):
+    if not newme27.valid(message.text):
+        await message.answer("Промокод недействителен или срок акции истёк.")
+        return
+    uid = message.from_user.id
+    campaign = newme_campaign()
+    try:
+        current = await asyncio.to_thread(campaign.current, uid)
+        if current:
+            if current["state"] == "open":
+                session = await asyncio.to_thread(campaign.session, current)
+                if stripe_value(session, "status") == "open" and stripe_value(session, "url"):
+                    await message.answer("Вы уже начали оформление NEWME27. Продолжите или отмените его.",
+                        reply_markup=newme_payment_keyboard(current["order_id"], stripe_value(session, "url")))
+                    return
+            raise newme27.Unsafe("reserved")
+        labels = []
+        for code in newme27.DAYS:
+            _, original, total = await asyncio.to_thread(campaign.price, code)
+            labels.append(f"{newme27.LABEL[code]}: {newme27.format_eur(original)} → "
+                          f"{newme27.format_eur(total)}, экономия {newme27.format_eur(original-total)}")
+    except Exception as exc:
+        await newme_error(message, exc)
+        return
+    nonce = secrets.token_hex(8)
+    await state.set_data({"nonce": nonce, "uid": uid})
+    await state.set_state(NewMeStates.choose)
+    await message.answer("NEWME27: скидка 15% на одну покупку до 31.12.2026 включительно (МСК).\n"
+                         + "\n".join(labels), reply_markup=inline_keyboard([
+        [InlineKeyboardButton(text=label, callback_data=f"nm:{nonce}:{code}")]
+        for code, label in newme27.LABEL.items()
+    ]))
+
+
+def newme_payment_keyboard(key, url):
+    return inline_keyboard([
+        [InlineKeyboardButton(text="Оплатить", url=url)],
+        [InlineKeyboardButton(text="Отменить оформление", callback_data=f"nm_cancel:{key}")],
+    ])
+
+
+@router.callback_query(F.data.startswith("nm_cancel:"), StateFilter("*"))
+async def newme_cancel(callback: types.CallbackQuery):
+    await callback.answer()
+    try:
+        await asyncio.to_thread(newme_campaign().cancel, callback.from_user.id, callback.data.split(":")[1])
+    except Exception as exc:
+        await newme_error(callback.message, exc)
+        return
+    await callback.message.edit_text("Оформление отменено. Промокод не использован.")
+
+
+@router.callback_query(F.data.startswith("nm:"), StateFilter(NewMeStates.choose, NewMeStates.confirm))
+async def newme_select(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    uid = callback.from_user.id
+    parts = callback.data.split(":")
+    if (callback.message.chat.type != "private" or data.get("uid") != uid or len(parts) != 3
+            or data.get("nonce") != parts[1] or not newme27.enabled()):
+        await callback.answer("Предложение недоступно.", show_alert=True)
+        return
+    await callback.answer()
+    action = parts[2]
+    campaign = newme_campaign()
+    try:
+        if action == "pay":
+            q = data.get("quote")
+            newme27.require(q and q["uid"] == uid)
+            url = await asyncio.to_thread(campaign.checkout, q)
+            current = await asyncio.to_thread(campaign.current, uid)
+            newme27.require(current and current["state"] == "open", "reserved")
+            await callback.message.answer("Оплатите заказ по ссылке. Банк сначала зарезервирует сумму.",
+                reply_markup=newme_payment_keyboard(current["order_id"], url))
+            await state.clear()
+            return
+        if action in ("renew", "once"):
+            newme27.require(data.get("quote") and not data["quote"]["sub"])
+            code = data["quote"]["tariff"]
+        else:
+            code = action
+        q = await asyncio.to_thread(campaign.quote, uid, code, action == "renew")
+        nonce = secrets.token_hex(8)
+        await state.set_data({"nonce": nonce, "uid": uid, "quote": q})
+        await state.set_state(NewMeStates.confirm)
+        rows = [[InlineKeyboardButton(text="Подтверждаю условия и перехожу к оплате", callback_data=f"nm:{nonce}:pay")]]
+        if not q["sub"]:
+            option = "once" if q["renew"] else "renew"
+            label = "Без автопродления" if q["renew"] else "Выбрать регулярное продление"
+            rows.append([InlineKeyboardButton(text=label, callback_data=f"nm:{nonce}:{option}")])
+        await callback.message.edit_text(newme27.description(q), reply_markup=inline_keyboard(rows))
+    except Exception as exc:
+        await newme_error(callback.message, exc)
+
+
+@router.callback_query(F.data == "newme27_stats", StateFilter("*"))
+@admin_private_only(ADMIN_IDS)
+async def newme_stats(callback: types.CallbackQuery):
+    with newme_campaign().transaction() as cur:
+        cur.execute("""SELECT count(*) FILTER(WHERE state='applied'),
+                      COALESCE(sum(total_minor) FILTER(WHERE state='applied'),0),
+                      COALESCE(sum(discount_minor) FILTER(WHERE state='applied'),0),
+                      count(*) FILTER(WHERE state='applied' AND kind='new'),
+                      count(*) FILTER(WHERE state='applied' AND kind='extension'),
+                      count(*) FILTER(WHERE state='applied' AND kind='returning'),
+                      count(*) FILTER(WHERE state IN ('review','refund_review','paid'))
+                      FROM newme27_orders""")
+        count, sales, discount, first, extended, returned, review = cur.fetchone()
+    await callback.answer()
+    await callback.message.answer(
+        f"NEWME27 · подтверждено без спорных возвратов: {count}\nВыручка: {newme27.format_eur(sales)}\n"
+        f"Скидки: {newme27.format_eur(discount)}\nНовые: {first}\nПродления: {extended}\n"
+        f"Вернулись: {returned}\nТребуют сверки: {review}"
+    )
+
+
 def get_main_keyboard(telegram_id=None):
     rows = [
         [KeyboardButton(text="🧘 Бесплатный урок")],
@@ -11309,6 +11514,8 @@ def get_main_keyboard(telegram_id=None):
         [KeyboardButton(text="💬 Задать вопрос"), KeyboardButton(text="🚨 Правила клуба")],
         [KeyboardButton(text="🎁 Подарить доступ в клуб")],
     ]
+    if newme27.enabled():
+        rows.append([KeyboardButton(text=newme27.BUTTON)])
     if telegram_id is not None and int(telegram_id) in ADMIN_IDS:
         rows.append([KeyboardButton(text="🛠 Управление подарками")])
         rows.append([KeyboardButton(text="📅 Управление расписанием")])
@@ -16479,6 +16686,7 @@ def get_admin_menu_keyboard():
         [InlineKeyboardButton(text=section["button"], callback_data=f"admin_menu:{section_key}")]
         for section_key, section in ADMIN_MENU_SECTIONS.items()
     ]
+    rows.append([InlineKeyboardButton(text="NEWME27 · статистика", callback_data="newme27_stats")])
     rows.append([InlineKeyboardButton(
         text="💳 Отправить ссылку на оплату",
         callback_data="admin_billing_portal:start",
@@ -17676,6 +17884,18 @@ async def stripe_webhook(request):
                 cur.close()
                 conn.close()
 
+        if (event_type.startswith("checkout.session.")
+                and stripe_value(event_object, "metadata", "payment_kind") == "newme27"):
+            key = stripe_value(event_object, "metadata", "order_id")
+            try:
+                await asyncio.to_thread(newme_campaign().process, key, object_id)
+            except Exception as exc:
+                logging.error("NEWME27_WEBHOOK_RETRY category=%s", type(exc).__name__)
+                await release_event_processing(event_id, claim_generation)
+                return web.Response(status=500)
+            await mark_event_processed(event_id, claim_generation)
+            return web.Response(status=200)
+
         # ---------- 1. ОПЛАТА ЧЕРЕЗ CHECKOUT (ПЕРВИЧНАЯ ИЛИ ПРОДЛЕНИЕ) ----------
         if event_type == 'checkout.session.completed':
             session = event_object
@@ -18377,6 +18597,12 @@ async def stripe_webhook(request):
                         await release_event_processing(event_id, claim_generation)
                         return web.Response(status=500)
 
+                # Stripe's technical zero invoice must not consume the club trial.
+                if (amount_paid == 0 and stripe_value(subscription, "metadata", "newme27_order")
+                        and subscription_status == "trialing"):
+                    conn.rollback()
+                    await mark_event_processed(event_id, claim_generation)
+                    return web.Response(status=200)
                 invoice_action = successful_invoice_action(
                     amount_paid,
                     billing_reason,
@@ -20833,6 +21059,11 @@ async def stripe_webhook(request):
                     await release_event_processing(event_id, claim_generation)
                 if gift_mark_processed or gift_release_event:
                     return gift_response
+            if payment_intent and await asyncio.to_thread(
+                newme_campaign().refund, payment_intent, event_type, stripe_value(refund_object, "status")
+            ):
+                await mark_event_processed(event_id, claim_generation)
+                return web.Response(status=200)
             proof = subscription_refund_proof_from_event(event_type, refund_object)
             try:
                 proof = await enrich_subscription_refund_proof(proof)
@@ -24092,13 +24323,24 @@ async def process_pending_message_deliveries(limit=25):
     }
 
 
+async def recover_newme_orders():
+    try:
+        await asyncio.to_thread(newme_campaign().recover)
+    except Exception as exc:
+        logging.error("NEWME27_RECOVERY_FAILED category=%s", type(exc).__name__)
+
+
 async def scheduled_process_message_deliveries():
-    return await run_scheduled_with_lock(
-        "process_message_deliveries",
-        five_minute_schedule_slot(),
-        process_pending_message_deliveries,
-        lease_minutes=20,
-    )
+    recovery = asyncio.create_task(recover_newme_orders())
+    try:
+        return await run_scheduled_with_lock(
+            "process_message_deliveries",
+            five_minute_schedule_slot(),
+            process_pending_message_deliveries,
+            lease_minutes=20,
+        )
+    finally:
+        await recovery
 
 
 async def apply_reserved_gifts(limit=50):

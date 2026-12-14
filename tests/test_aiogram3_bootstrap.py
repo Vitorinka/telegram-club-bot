@@ -3156,8 +3156,8 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(closed_during_reply, [True])
 
     async def test_handlers_are_registered_on_native_aiogram3_router(self):
-        self.assertEqual(len(self.main.router.message.handlers), 78)
-        self.assertEqual(len(self.main.router.callback_query.handlers), 44)
+        self.assertEqual(len(self.main.router.message.handlers), 80)
+        self.assertEqual(len(self.main.router.callback_query.handlers), 47)
 
     async def test_ast_handler_inventory_matches_expected_commands_and_callbacks(self):
         source = Path(self.main.__file__).read_text()
@@ -3188,8 +3188,10 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
                     callback_handlers.append(node.name)
                     callback_filters.append(text)
 
-        self.assertEqual(len(message_handlers), 78)
-        self.assertEqual(len(callback_handlers), 44)
+        self.assertEqual(len(message_handlers), 80)
+        self.assertEqual(len(callback_handlers), 47)
+        self.assertTrue({"newme_start", "newme_code"}.issubset(message_handlers))
+        self.assertTrue({"newme_select", "newme_stats", "newme_cancel"}.issubset(callback_handlers))
         self.assertEqual(
             commands,
             [

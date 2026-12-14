@@ -1,0 +1,417 @@
+import asyncio
+import concurrent.futures
+import json
+from types import SimpleNamespace
+import os
+import unittest
+from contextlib import closing
+from datetime import timedelta
+from unittest.mock import patch, Mock, AsyncMock
+
+import newme27 as promo
+from checkout_safety import claim_checkout_session_record
+from db_migrations import run_migrations
+from tests.test_newme27 import price, subscription, NOW, END
+from tests.test_postgres_migrations_integration import create_temp_db, drop_temp_db, import_main, connect
+
+
+@unittest.skipUnless(os.getenv("POSTGRES_TEST_DSN"), "isolated PostgreSQL required")
+class CampaignTests(unittest.TestCase):
+    def setUp(self):
+        name, self.dsn = create_temp_db()
+        self.addCleanup(drop_temp_db, name)
+        run_migrations(self.conn)
+        self.bot = import_main()
+        for p in (
+            patch.dict(
+                os.environ, NEWME27_ENABLED="true", PRICE_6M="price_sub_6", PRICE_12M="price_sub_12"
+            ),
+            patch.object(promo, "now", return_value=NOW),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        self.api = Mock()
+        self.api.Price.retrieve.side_effect = lambda pid: price(pid[6:])
+        self.live = []
+        self.api.Subscription.list.side_effect = lambda **kw: {"data": self.live}
+        self.api.Subscription.retrieve.side_effect = lambda *a, **kw: self.live[0]
+        self.api.Subscription.modify.side_effect = self.move
+        self.api.Subscription.create.side_effect = self.create
+        self.api.checkout.Session.create.side_effect = self.open
+        self.api.checkout.Session.retrieve.side_effect = lambda sid: self.session
+        self.api.PaymentIntent.retrieve.side_effect = lambda pi: self.intent
+        self.api.PaymentIntent.capture.side_effect = self.capture
+        self.api.Charge.retrieve.side_effect = lambda cid: self.charge
+        self.flow = promo.Campaign(
+            self.conn,
+            self.api,
+            self.bot.apply_newme_access,
+            self.bot.newme_review,
+            self.bot.assert_stripe_identity_available,
+        )
+        self.query("INSERT INTO users (telegram_id, paid) VALUES (123,false)")
+
+    def conn(self):
+        db = connect(self.dsn)
+        with db.cursor() as cur:
+            cur.execute("SET TIME ZONE 'UTC'")
+        return db
+
+    def query(self, query, args=()):
+        with closing(self.conn()) as db, db, db.cursor() as cur:
+            cur.execute(query, args)
+            return cur.fetchall() if cur.description else None
+
+    def active(self, code, cancel=False):
+        self.live = [subscription(code, cancel)]
+        self.query(
+            """UPDATE users SET paid=true,expiry_date=%s,stripe_customer_id='cus_test',
+                   stripe_subscription_id='sub_test',auto_renew=%s WHERE telegram_id=123""",
+            (END, not cancel),
+        )
+
+    def move(self, sid, **args):
+        self.assertEqual(self.intent["status"], "succeeded")
+        self.assertNotIn("items", args)
+        self.assertEqual(sid, "sub_test")
+        self.live[0].update(status="trialing", billing_cycle_anchor=args["trial_end"], **args)
+        return self.live[0]
+
+    def create(self, **args):
+        self.assertFalse(self.live)
+        self.live = [subscription(args["items"][0]["price"][6:])]
+        return self.move("sub_test", trial_end=args["trial_end"], metadata=args["metadata"])
+
+    def open(self, **args):
+        self.assertEqual(args["mode"], "payment")
+        self.assertEqual(args["payment_intent_data"]["capture_method"], "manual")
+        self.key = args["client_reference_id"]
+        total = args["line_items"][0]["price_data"]["unit_amount"]
+        self.session = dict(
+            args,
+            id="cs_test",
+            status="open",
+            amount_total=total,
+            currency="eur",
+            payment_intent="pi_test",
+            url="https://example.invalid",
+            customer="cus_test",
+        )
+        self.intent = dict(
+            id="pi_test",
+            customer="cus_test",
+            amount=total,
+            currency="eur",
+            payment_method="pm_card",
+            status="requires_capture",
+            amount_capturable=total,
+            **args["payment_intent_data"],
+        )
+        return self.session
+
+    def capture(self, pi, **args):
+        self.intent.update(
+            status="succeeded", amount_received=self.intent["amount"], latest_charge="ch_test"
+        )
+        self.charge = dict(
+            id="ch_test",
+            paid=True,
+            captured=True,
+            created=promo.seconds(NOW) - 200,
+            payment_intent=pi,
+            balance_transaction="txn_test",
+        )
+        self.api.BalanceTransaction.retrieve.return_value = dict(
+            source="ch_test", created=promo.seconds(NOW)
+        )
+        return self.intent
+
+    def order(self, code="sub_6", renew=False):
+        self.q = self.flow.quote(123, code, renew)
+        self.flow.checkout(self.q)
+        self.session.update(status="complete")
+
+    def check(self, expiry, renew):
+        self.assertEqual(
+            self.query("SELECT paid,expiry_date,auto_renew FROM users"), [(True, expiry, renew)]
+        )
+        self.assertEqual(
+            self.query("SELECT state,payment_id FROM newme27_orders"), [("applied", "pi_test")]
+        )
+        for table in ("payment_events", "access_events"):
+            self.assertEqual(self.query(f"SELECT count(*) FROM {table}"), [(1,)])
+        self.assertEqual(
+            self.query(
+                "SELECT count(*) FROM message_delivery_events WHERE delivery_type='stripe_user_message'"
+            ),
+            [(1,)],
+        )
+
+    def test_new_six_and_duplicate_webhook(self):
+        self.order(renew=True)
+        self.flow.process(self.key)
+        self.flow.process(self.key)
+        self.check(NOW + timedelta(days=180), True)
+        self.api.Subscription.create.assert_called_once()
+        self.api.PaymentIntent.capture.assert_called_once()
+        with self.assertRaises(promo.Unsafe):
+            self.flow.reserve(self.q)
+
+    def test_new_year_without_consent(self):
+        self.order("sub_12")
+        self.flow.process(self.key)
+        self.check(NOW + timedelta(days=365), False)
+        self.api.Subscription.create.assert_not_called()
+
+    def test_returning(self):
+        self.query(
+            "UPDATE users SET first_payment_done=true,auto_renew=false,expiry_date=%s",
+            (NOW - timedelta(days=1),),
+        )
+        self.order()
+        self.flow.process(self.key)
+        self.check(NOW + timedelta(days=180), False)
+        self.assertEqual(self.q["kind"], "returning")
+
+    def test_monthly_prepaid_six(self):
+        self.active("sub_1")
+        self.order()
+        self.flow.process(self.key)
+        self.check(END + timedelta(days=180), True)
+        self.assertEqual(self.q["renew_amount"], 5000)
+        self.api.Subscription.create.assert_not_called()
+
+    def test_year_to_six_keeps_original_renewal(self):
+        self.active("sub_12")
+        self.order("sub_6")
+        self.flow.process(self.key)
+        self.check(END + timedelta(days=180), True)
+        self.assertEqual(self.q["renew_amount"], 41000)
+        self.assertEqual(self.q["renew_months"], 12)
+        self.assertEqual(self.live[0]["billing_cycle_anchor"], promo.seconds(END + timedelta(days=180)))
+        self.api.Subscription.create.assert_not_called()
+
+    def test_anchor_not_confirmed_never_sends_false_success(self):
+        self.active("sub_1")
+        self.order()
+
+        def incorrect(*args, **kwargs):
+            result = self.move(*args, **kwargs)
+            result["billing_cycle_anchor"] = promo.seconds(END)
+            return result
+
+        self.api.Subscription.modify.side_effect = incorrect
+        self.flow.process(self.key)
+        self.assertEqual(self.query("SELECT state FROM newme27_orders"), [("review",)])
+        self.assertEqual(
+            self.query(
+                "SELECT count(*) FROM message_delivery_events WHERE delivery_type='stripe_user_message'"
+            ),
+            [(0,)],
+        )
+
+    def test_subscription_cancelled_before_capture(self):
+        self.active("sub_1")
+        self.order()
+        self.live[0]["cancel_at_period_end"] = True
+        self.api.PaymentIntent.cancel.return_value = {"status": "canceled"}
+        self.flow.process(self.key)
+        self.api.PaymentIntent.capture.assert_not_called()
+        self.api.Subscription.modify.assert_not_called()
+
+    def test_admin_stats_and_multiple_subscriptions(self):
+        self.active("sub_1")
+        self.live.append(dict(subscription("sub_6"), id="sub_second"))
+        with self.assertRaises(promo.Unsafe):
+            self.flow.quote(123, "sub_6")
+        self.live.pop()
+        self.order()
+        self.flow.process(self.key)
+        admin = SimpleNamespace(
+            id=(
+                self.bot.ADMIN_IDS[0]
+                if isinstance(self.bot.ADMIN_IDS, list)
+                else next(iter(self.bot.ADMIN_IDS))
+            )
+        )
+        message = SimpleNamespace(
+            chat=SimpleNamespace(type="private"), answer=AsyncMock(), from_user=admin
+        )
+        callback = SimpleNamespace(from_user=admin, message=message, answer=AsyncMock())
+        with patch.object(self.bot, "newme_campaign", return_value=self.flow):
+            asyncio.run(self.bot.newme_stats(callback))
+        text = message.answer.await_args.args[0]
+        self.assertIn("Продления: 1", text)
+        self.assertIn("Выручка: 204 €", text)
+        self.assertIn("Скидки: 36 €", text)
+
+    def test_yearly_prepaid_year_recover_after_stripe_response_lost(self):
+        self.active("sub_12")
+        self.order("sub_12")
+
+        def lost(*a, **kw):
+            self.move(*a, **kw)
+            raise TimeoutError
+
+        self.api.Subscription.modify.side_effect = lost
+        with self.assertRaises(TimeoutError):
+            self.flow.process(self.key)
+        self.assertEqual(self.query("SELECT state FROM newme27_orders"), [("paid",)])
+        self.flow.process(self.key)
+        self.check(END + timedelta(days=365), True)
+        self.api.Subscription.modify.assert_called_once()
+        self.api.PaymentIntent.capture.assert_called_once()
+
+    def test_yearly_prepaid_six_disabled(self):
+        self.active("sub_12", True)
+        self.order()
+        self.flow.process(self.key)
+        self.check(END + timedelta(days=180), False)
+        self.assertTrue(self.api.Subscription.modify.call_args.kwargs["cancel_at_period_end"])
+
+    def test_cross_checkout_guard_and_concurrent_claim(self):
+        q = self.flow.quote(123, "sub_6")
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            rows = list(pool.map(self.flow.reserve, [q, q]))
+        self.assertEqual(rows[0]["order_id"], rows[1]["order_id"])
+        with self.flow.transaction() as cur:
+            self.assertEqual(
+                claim_checkout_session_record(cur, 123, "sub_12", "subscription")["action"],
+                "payment_pending",
+            )
+        self.assertEqual(self.query("SELECT count(*) FROM checkout_sessions"), [(0,)])
+
+    def test_normal_blocks_campaign(self):
+        with self.flow.transaction() as cur:
+            claim_checkout_session_record(cur, 123, "sub_1", "subscription")
+        with self.assertRaises(promo.Unsafe):
+            self.flow.checkout(self.flow.quote(123, "sub_6"))
+        self.api.checkout.Session.create.assert_not_called()
+
+    def test_double_click_reuses_and_expired_releases(self):
+        q = self.flow.quote(123, "sub_6")
+        self.flow.checkout(q)
+        self.flow.checkout(q)
+        self.api.checkout.Session.create.assert_called_once()
+        self.session.update(status="expired")
+        self.flow.process(self.key)
+        self.assertNotEqual(self.flow.reserve(q)["order_id"], self.key)
+
+    def test_late_authorization_is_voided(self):
+        self.order()
+        self.api.PaymentIntent.cancel.return_value = {"status": "canceled"}
+        with patch.object(promo, "now", return_value=promo.END):
+            self.flow.process(self.key)
+        self.api.PaymentIntent.capture.assert_not_called()
+        self.assertEqual(self.query("SELECT state FROM newme27_orders"), [("cancelled",)])
+
+    def test_failed_or_cancelled_not_credited(self):
+        self.order()
+        self.intent.update(status="canceled")
+        self.flow.process(self.key)
+        self.assertEqual(self.query("SELECT paid FROM users"), [(False,)])
+        self.assertEqual(self.query("SELECT count(*) FROM payment_events"), [(0,)])
+
+    def test_wrong_amount_never_captured(self):
+        self.order()
+        self.intent.update(amount=1)
+        self.flow.process(self.key)
+        self.api.PaymentIntent.capture.assert_not_called()
+        self.assertEqual(self.query("SELECT state FROM newme27_orders"), [("review",)])
+
+    def test_refund_is_reviewed_without_revoke_or_reuse(self):
+        self.order()
+        self.flow.process(self.key)
+        self.assertTrue(self.flow.refund("pi_test", "charge.refunded", "succeeded"))
+        self.flow.process(self.key)
+        self.assertEqual(self.query("SELECT state FROM newme27_orders"), [("refund_review",)])
+        self.assertEqual(self.query("SELECT paid FROM users"), [(True,)])
+
+    def test_owner_only_cancel_before_capture(self):
+        self.flow.checkout(self.flow.quote(123, "sub_6"))
+        with self.assertRaises(promo.Unsafe):
+            self.flow.cancel(124, self.key)
+        self.api.checkout.Session.expire.assert_not_called()
+        self.api.checkout.Session.expire.return_value = {"id": "cs_test", "status": "expired"}
+        self.flow.cancel(123, self.key)
+        self.assertEqual(self.query("SELECT state FROM newme27_orders"), [("expired",)])
+
+    def test_recovered_capture_after_kill_switch(self):
+        self.order()
+
+        def lost(*a, **kw):
+            self.capture(*a, **kw)
+            raise TimeoutError
+
+        self.api.PaymentIntent.capture.side_effect = lost
+        with self.assertRaises(TimeoutError):
+            self.flow.process(self.key)
+        with patch.object(self.bot, "get_db_conn", self.conn):
+            self.assertTrue(self.bot.fetch_subscription_removal_user(123)[-1])
+        with patch.dict(os.environ, NEWME27_ENABLED="false"):
+            self.flow.process(self.key)
+        self.check(NOW + timedelta(days=180), False)
+        self.api.PaymentIntent.capture.assert_called_once()
+
+    def test_newme_webhook_real_claim_duplicate_and_second_event(self):
+        self.order()
+
+        async def send(eid):
+            event = dict(
+                id=eid,
+                type="checkout.session.completed",
+                created=promo.seconds(NOW),
+                data={"object": self.session},
+            )
+            req = SimpleNamespace(
+                path="/stripe-payment",
+                host="club.example",
+                content_type="application/json",
+                headers={"Stripe-Signature": "sig"},
+                read=AsyncMock(return_value=json.dumps(event).encode()),
+            )
+            with patch.object(
+                self.bot, "construct_verified_stripe_event", return_value=event
+            ), patch.object(self.bot, "get_db_conn", self.conn), patch.object(
+                self.bot, "newme_campaign", return_value=self.flow
+            ):
+                result = await self.bot.stripe_webhook(req)
+                self.assertEqual(result.status, 200)
+
+        for eid in ("evt_newme1", "evt_newme1", "evt_newme2"):
+            asyncio.run(send(eid))
+        self.check(NOW + timedelta(days=180), False)
+        self.assertEqual(self.query("SELECT count(*) FROM stripe_events WHERE processed"), [(2,)])
+
+    def test_old_renewal_imminent_fails_before_checkout(self):
+        self.active("sub_1")
+        self.live[0]["items"]["data"][0]["current_period_end"] = promo.seconds(NOW + timedelta(hours=1))
+        with self.assertRaises(promo.Unsafe):
+            self.flow.quote(123, "sub_6")
+        self.api.checkout.Session.create.assert_not_called()
+
+    def test_changed_price_voids_hold(self):
+        self.order()
+        self.api.Price.retrieve.side_effect = lambda _: dict(price("sub_6"), unit_amount=35000)
+        self.api.PaymentIntent.cancel.return_value = {"status": "canceled"}
+        self.flow.process(self.key)
+        self.api.PaymentIntent.capture.assert_not_called()
+        self.assertEqual(self.query("SELECT state FROM newme27_orders"), [("cancelled",)])
+
+    def test_menu_deadline_and_visible_amounts(self):
+        buttons = lambda: [b.text for row in self.bot.get_main_keyboard(123).keyboard for b in row]
+        self.assertIn(promo.BUTTON, buttons())
+        self.active("sub_1")
+        quote = self.flow.quote(123, "sub_6")
+        text = promo.description(quote)
+        for label in (
+            "240 €",
+            "36 €",
+            "204 €",
+            "50 €",
+            "15.09.2027",
+            promo.date(END + timedelta(days=180)),
+        ):
+            self.assertIn(label, text)
+        with patch.object(promo, "now", return_value=promo.END):
+            self.assertNotIn(promo.BUTTON, buttons())

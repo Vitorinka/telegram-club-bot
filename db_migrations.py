@@ -1071,6 +1071,16 @@ MIGRATION_BASELINE_REQUIREMENTS = {
             },
         },
     },
+    "0040_newme27": {
+        "tables": ("newme27_orders",),
+        "columns": {"newme27_orders": (
+            "order_id", "telegram_id", "state", "quote", "tariff", "kind", "created_at",
+            "original_minor", "discount_minor", "total_minor", "currency", "previous_expiry",
+            "new_expiry", "customer_id", "subscription_id", "session_id", "payment_id",
+            "paid_at", "next_check", "review_reason",
+        )},
+        "indexes": ("newme27_one_order_per_user", "newme27_due"),
+    },
     "0039_renewal_notification_history": {
         "tables": ("message_delivery_events",),
         "columns": {
