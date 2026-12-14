@@ -185,6 +185,53 @@ def mark_checkout_completed(cur, session_id, customer_id=None, subscription_id=N
     )
 
 
+def record_subscription_checkout(cur, session_id, telegram_id, customer_id, subscription_id, paid):
+    """Return whether the caller should establish a pending link. Never grant access."""
+    if not (session_id and customer_id and subscription_id):
+        return False
+    cur.execute(
+        """
+        SELECT id, status,
+               EXISTS (SELECT 1 FROM payment_events
+                       WHERE telegram_id = %s AND stripe_subscription_id = %s
+                         AND stripe_customer_id = %s AND payment_status = 'succeeded'),
+               EXISTS (SELECT 1 FROM stripe_links
+                       WHERE telegram_id = %s AND stripe_subscription_id = %s)
+        FROM checkout_sessions
+        WHERE stripe_session_id = %s AND telegram_id = %s AND mode = 'subscription'
+          AND (stripe_customer_id IS NULL OR stripe_customer_id = %s)
+          AND (stripe_subscription_id IS NULL OR stripe_subscription_id = %s)
+        FOR UPDATE
+        """,
+        (telegram_id, subscription_id, customer_id, telegram_id, subscription_id,
+         session_id, telegram_id, customer_id, subscription_id),
+    )
+    row = cur.fetchone()
+    if not row or row[1] not in ("open", "payment_pending"):
+        return False
+    _, _, invoiced, linked = row
+    if paid or invoiced:
+        mark_checkout_completed(cur, session_id, customer_id, subscription_id)
+    else:
+        # A later paid invoice can close only the exact binding from this signed session.
+        cur.execute(
+            """UPDATE checkout_sessions SET stripe_customer_id=%s, stripe_subscription_id=%s
+               WHERE id=%s""",
+            (customer_id, subscription_id, row[0]),
+        )
+    return not (linked or invoiced)
+
+
+def close_invoiced_subscription_checkout(cur, telegram_id, customer_id, subscription_id):
+    cur.execute(
+        """UPDATE checkout_sessions
+           SET status='completed', completed_at=NOW(), updated_at=NOW()
+           WHERE mode='subscription' AND status IN ('open','payment_pending')
+             AND telegram_id=%s AND stripe_customer_id=%s AND stripe_subscription_id=%s""",
+        (telegram_id, customer_id, subscription_id),
+    )
+
+
 def mark_checkout_terminal(cur, session_id, status, error_text=None):
     cur.execute(
         """

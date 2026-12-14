@@ -91,6 +91,8 @@ from checkout_safety import (
     live_subscription_is_paid,
     manual_link_access_decision,
     mark_checkout_completed,
+    record_subscription_checkout,
+    close_invoiced_subscription_checkout,
     mark_checkout_failed,
     mark_checkout_open,
     mark_checkout_terminal,
@@ -18183,6 +18185,15 @@ async def stripe_webhook(request):
                         await release_event_processing(event_id, claim_generation)
                         return web.Response(status=500)
 
+                    # A late Checkout must not overwrite invoice or subscription state.
+                    if not record_subscription_checkout(
+                        cur, session_id, int(user_id), customer_id, sub_id,
+                        paid=stripe_value(session, "payment_status") == "paid",
+                    ):
+                        conn.commit()
+                        await mark_event_processed(event_id, claim_generation)
+                        return web.Response(status=200)
+
                     cur.execute("""
                         INSERT INTO users (
                             telegram_id,
@@ -19027,6 +19038,7 @@ async def stripe_webhook(request):
                     recovered_after_failure=was_payment_failed,
                 )
                 if payment_kind == "initial_subscription":
+                    close_invoiced_subscription_checkout(cur, telegram_id, customer_id, sub_id)
                     cancel_first_purchase_recovery_deliveries(
                         cur,
                         telegram_id,

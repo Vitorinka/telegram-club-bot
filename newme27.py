@@ -182,14 +182,33 @@ class Campaign:
         require(identifier(p) == pid, "price")
         return pid, amount(p), discounted(p, code)
 
-    def subscriptions(self, customer):
+    def subscriptions(self, customer, uid=None):
         if not customer:
             return []
         page = self.stripe.Subscription.list(customer=customer, status="all", limit=100)
         require(not val(page, "has_more"), "multiple")
+        if uid is not None:
+            for sub in val(page, "data"):
+                require(identifier(val(sub, "customer")) == customer)
+                require(str(val(sub, "metadata", "telegram_id") or uid) == str(uid))
         return [
             s for s in val(page, "data") if val(s, "status") not in ("canceled", "incomplete_expired")
         ]
+
+    def checked_subscriptions(self, uid, customer, history):
+        # A previous customer must never be selected as a fallback billing target.
+        if history:
+            for cid in [customer, *history]:
+                profile = self.stripe.Customer.retrieve(cid)
+                require(identifier(profile) == cid and not val(profile, "deleted"))
+                require(str(val(profile, "metadata", "telegram_id") or uid) == str(uid))
+            for cid in history:
+                require(not self.subscriptions(cid, uid), "multiple")
+        return self.subscriptions(customer, uid)
+
+    def verify_owners(self, cur, uid, customer, sub, history):
+        for cid in sorted(set(history) | ({customer} if customer else set())):
+            self.identity(cur, uid, cid, sub if cid == customer else None, source="newme27")
 
     def quote(self, uid, code, consent=False):
         require(enabled(), "ended")
@@ -216,9 +235,15 @@ class Campaign:
             customers.add(identifier(val(obj, "customer")))
             if val(obj, "status") not in ("canceled", "incomplete_expired"):
                 sub = obj
-        require(len(customers) <= 1 and None not in customers)
-        customer = next(iter(customers), None)
-        live = self.subscriptions(customer)
+        require(None not in customers)
+        customer = u["stripe_customer_id"] or (next(iter(customers)) if len(customers) == 1 else None)
+        require(not customers or customer)
+        require(not sub or identifier(val(sub, "customer")) == customer)
+        history = sorted(customers - {customer})
+        if history:
+            with self.transaction() as cur:
+                self.verify_owners(cur, uid, customer, identifier(sub), history)
+        live = self.checked_subscriptions(uid, customer, history)
         require(
             [identifier(s) for s in live] == ([pointer] if sub else []) and linked <= {identifier(sub)},
             "multiple",
@@ -272,6 +297,7 @@ class Campaign:
             original=original,
             total=total,
             customer=customer,
+            history=history,
             sub=identifier(sub),
             pointer=pointer,
             base=base,
@@ -299,7 +325,7 @@ class Campaign:
                 u["stripe_subscription_id"] == q["pointer"]
                 and u["stripe_customer_id"] in (None, q["customer"])
             )
-            self.identity(cur, uid, q["customer"], q["sub"], source="newme27")
+            self.verify_owners(cur, uid, q["customer"], q["sub"], q["history"])
             cur.execute(
                 """SELECT 1 FROM checkout_sessions WHERE telegram_id=%s AND
                            status IN ('creating','creation_unknown','open','payment_pending','manual_review_required')
@@ -596,8 +622,8 @@ class Campaign:
                 or u["expiry_date"] == target,
                 "access_changed",
             )
-            self.identity(cur, q["uid"], customer, q["sub"], source="newme27")
-        subs = self.subscriptions(customer)
+            self.verify_owners(cur, q["uid"], customer, q["sub"], q.get("history", []))
+        subs = self.checked_subscriptions(q["uid"], customer, q.get("history", []))
         require(len(subs) <= 1, "multiple")
         sub = subs[0] if subs else None
         if q["sub"]:

@@ -345,6 +345,113 @@ class CampaignTests(unittest.TestCase):
             self.flow.checkout(self.flow.quote(123, "sub_6"))
         self.api.checkout.Session.create.assert_not_called()
 
+    def historical_customer(self):
+        self.query("UPDATE users SET stripe_customer_id='cus_test', first_payment_done=true")
+        self.query("""INSERT INTO stripe_links
+                   (telegram_id,stripe_customer_id,stripe_subscription_id,status,is_active)
+                   VALUES (123,'cus_old','sub_old','canceled',false)""")
+        self.old = dict(subscription(), id="sub_old", customer="cus_old", status="canceled")
+        self.api.Customer.retrieve.side_effect = lambda cid: dict(id=cid, metadata={"telegram_id":"123"})
+        self.api.Subscription.list.side_effect = lambda customer, **kw: {
+            "data": [self.old] if customer == "cus_old" else self.live
+        }
+
+    def test_active_with_historical_customer_keeps_tariff_and_history(self):
+        self.active("sub_1", cancel=True)
+        self.historical_customer()
+        self.order()
+        self.flow.process(self.key)
+        self.check(END + timedelta(days=180), False)
+        self.api.Subscription.create.assert_not_called()
+        self.api.Subscription.modify.assert_called_once()
+        self.assertEqual(self.query("SELECT status FROM stripe_links WHERE stripe_customer_id='cus_old'"),
+                         [("canceled",)])
+
+    def test_returning_with_historical_customer_uses_current_only(self):
+        self.historical_customer()
+        self.order("sub_12", renew=True)
+        self.assertEqual(self.session["customer"], "cus_test")
+        self.flow.process(self.key)
+        self.check(NOW + timedelta(days=365), True)
+        self.api.Subscription.create.assert_called_once()
+
+    def test_historical_owner_mismatch_or_active_subscription_blocks_checkout(self):
+        self.historical_customer()
+        self.query("INSERT INTO users(telegram_id,stripe_customer_id) VALUES(456,'cus_old')")
+        with self.assertRaises(self.bot.StripeIdentityConflictError):
+            self.flow.quote(123, "sub_6")
+        self.query("UPDATE users SET stripe_customer_id=NULL WHERE telegram_id=456")
+        self.old["metadata"] = {"telegram_id": "456"}
+        with self.assertRaises(promo.Unsafe):
+            self.flow.quote(123, "sub_6")
+        self.old.pop("metadata")
+        for status in ("active", "trialing", "past_due", "incomplete", "paused"):
+            self.old["status"] = status
+            with self.assertRaisesRegex(promo.Unsafe, "multiple"):
+                self.flow.quote(123, "sub_6")
+        self.api.checkout.Session.create.assert_not_called()
+
+    def test_parallel_subscription_appears_before_capture(self):
+        self.historical_customer()
+        self.order()
+        self.old["status"] = "active"
+        self.api.PaymentIntent.cancel.return_value = {"status": "canceled"}
+        self.flow.process(self.key)
+        self.api.PaymentIntent.capture.assert_not_called()
+        self.api.Subscription.create.assert_not_called()
+        self.assertEqual(self.flow.load(self.key)["state"], "cancelled")
+
+    def subscription_events(self, invoice_first, paid):
+        self.query("""INSERT INTO checkout_sessions
+                   (telegram_id,tariff_code,mode,stripe_session_id,status,idempotency_key)
+                   VALUES (123,'sub_1','subscription','cs_order','open','order')""")
+        sub = dict(subscription(), metadata={"telegram_id":"123"}, current_period_end=promo.seconds(END))
+        shared = dict(subscription="sub_test", customer="cus_test", metadata={"telegram_id":"123"})
+        session = dict(shared, id="cs_order", mode="subscription", status="complete",
+                       client_reference_id="123", payment_status="paid" if paid else "unpaid")
+        invoice = dict(shared, id="in_order", billing_reason="subscription_create", paid=True,
+                       amount_paid=5000, amount_due=5000, currency="eur", status="paid",
+                       lines={"data":[dict(subscription="sub_test", price={"id":"price_1m"},
+                                           period=dict(start=promo.seconds(NOW), end=promo.seconds(END)))]},
+                       payments={"data":[dict(status="paid", amount_paid=5000,
+                                             payment=dict(type="payment_intent",payment_intent="pi_order"))]})
+
+        def send(obj, eid):
+            event = dict(id=eid, created=promo.seconds(NOW), data={"object": obj},
+                         type="invoice.payment_succeeded" if obj is invoice else "checkout.session.completed")
+            req = SimpleNamespace(path="/stripe-payment", host="club.example", content_type="application/json",
+                                  headers={"Stripe-Signature":"sig"}, read=AsyncMock(return_value=b"{}"))
+            with patch.object(self.bot, "get_db_conn", self.conn), \
+                 patch.object(self.bot, "construct_verified_stripe_event", return_value=event), \
+                 patch.object(self.bot.stripe.Subscription, "retrieve", return_value=sub), \
+                 patch.object(self.bot.stripe.Invoice, "retrieve", return_value=invoice), \
+                 patch.object(self.bot, "notify_admins", AsyncMock()):
+                self.assertEqual(asyncio.run(self.bot.stripe_webhook(req)).status, 200)
+
+        if not invoice_first:
+            send(session,"evt_order")
+            self.assertEqual(self.query("SELECT paid FROM users"), [(False,)])
+            self.assertEqual(self.query("SELECT status FROM checkout_sessions"),
+                             [("completed" if paid else "open",)])
+        send(invoice,"evt_paid")
+        self.query("UPDATE users SET auto_renew=false")
+        send(session,"evt_order")
+        send(session,"evt_late")
+        self.assertEqual(self.query("SELECT paid,expiry_date,auto_renew FROM users"), [(True,END,False)])
+        self.assertEqual(self.query("SELECT status,is_active FROM stripe_links"), [("active",True)])
+        self.assertEqual(self.query("SELECT count(*) FROM payment_events"), [(1,)])
+        self.assertEqual(self.query("SELECT count(*) FROM access_events WHERE event_type='stripe_invoice_paid'"), [(1,)])
+        self.assertEqual(self.query("SELECT status FROM checkout_sessions"), [("completed",)])
+
+    def test_paid_checkout_then_invoice(self):
+        self.subscription_events(False, True)
+
+    def test_unpaid_checkout_then_invoice(self):
+        self.subscription_events(False, False)
+
+    def test_invoice_before_checkout_preserves_access_and_renewal(self):
+        self.subscription_events(True, False)
+
     def test_double_click_reuses_and_expired_releases(self):
         q = self.flow.quote(123, "sub_6")
         self.flow.checkout(q)
