@@ -5682,6 +5682,29 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(user_payload["keyboard_kind"], "retry_payment")
         self.assertFalse(self.admin_delivery_inserts(conn))
 
+    async def test_newme27_switch_expired_records_terminal_without_retry_prompt(self):
+        session = SimpleNamespace(id="cs_switch", client_reference_id="123")
+        event = SimpleNamespace(
+            id="evt_switch", type="checkout.session.expired", created=1720000000,
+            request={"idempotency_key": self.main.newme27.switch_key(session.id)},
+            data=SimpleNamespace(object=session),
+        )
+        request = FakeStripeRequest(
+            json.dumps({"id": event.id, "type": event.type, "data": {"object": vars(session)}}).encode(),
+            {"Stripe-Signature": "sig", "Content-Type": "application/json"},
+        )
+        conn = FakeConnection(fetches=[])
+        with patch.object(self.main, "construct_verified_stripe_event", return_value=event), \
+             patch.object(self.main, "claim_normalized_stripe_event", AsyncMock(return_value=("claimed", 1))), \
+             patch.object(self.main, "mark_event_processed", AsyncMock()) as processed, \
+             patch.object(self.main, "mark_checkout_terminal") as terminal, \
+             patch.object(self.main, "get_db_conn", return_value=conn):
+            response = await self.main.stripe_webhook(request)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(terminal.call_args.args[1:], (session.id, "expired"))
+        processed.assert_awaited_once_with(event.id, 1)
+        self.assertFalse(self.user_delivery_inserts(conn))
+
     async def test_stripeobject_metadata_regular_checkout_expired_does_not_enter_gift_branch(self):
         event_id = "evt_stripeobject_regular_expired"
         session = self.stripe_object({
@@ -8510,11 +8533,15 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
         matched = [h for h in handlers if (await h.check(message, raw_state=None))[0]]
         self.assertEqual(len(matched), 1)
         handler = matched[0]
+        for text in ("NEWME27", "newme_27", "NewMe 27", "NEWME-27"):
+            message.text = text
+            self.assertTrue((await handler.check(message, raw_state=None))[0])
         with patch.object(self.main, "newme_campaign") as factory, patch.object(
             self.main, "save_telegram_user_profile"
         ) as profile, patch.object(promo, "now", return_value=promo.END - timedelta(seconds=1)):
             campaign = factory.return_value
             campaign.current.return_value = None
+            campaign.ordinary_offer.return_value = None
             campaign.price.side_effect = [("six", 24000, 20400), ("year", 41000, 34850)]
             await handler.callback(message, state)
             profile.assert_called_once_with(message.from_user)

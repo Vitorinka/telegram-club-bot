@@ -404,7 +404,7 @@ class CriticalBotSafetyTests(unittest.TestCase):
             webhook_source[webhook_source.index('if purpose == "trial_success"'):],
             webhook_source[webhook_source.index("enqueue_user_payment_success_message("):],
             webhook_source[webhook_source.index('"PAYMENT_FAILED_MARKED: telegram_id=%s'):],
-            webhook_source[webhook_source.index("if user_id:\n                    enqueue_stripe_user_message"):],
+            webhook_source[webhook_source.index('"expired" if event_type == \'checkout.session.expired\' else "failed"'):],
         )
         for block in notification_blocks:
             enqueue_index = min(

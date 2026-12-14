@@ -11410,7 +11410,7 @@ async def prompt_newme_code(message, state, user_id):
     await message.answer("Введите промокод или /cancel для отмены.")
 
 
-@router.message(F.chat.type == "private", F.text.strip().upper() == "NEWME27", StateFilter("*"))
+@router.message(F.chat.type == "private", F.text.func(newme27.matches), StateFilter("*"))
 @router.message(F.chat.type == "private", F.text, StateFilter(NewMeStates.code))
 async def newme_code(message: types.Message, state: FSMContext):
     if not newme27.valid(message.text):
@@ -11430,16 +11430,33 @@ async def newme_code(message: types.Message, state: FSMContext):
                         reply_markup=newme_payment_keyboard(current["order_id"], stripe_value(session, "url")))
                     return
             raise newme27.Unsafe("reserved")
-        labels = []
-        for code in newme27.DAYS:
-            _, original, total = await asyncio.to_thread(campaign.price, code)
-            labels.append(f"{newme27.LABEL[code]}: {newme27.format_eur(original)} → "
-                          f"{newme27.format_eur(total)}, экономия {newme27.format_eur(original-total)}")
+        offer = await asyncio.to_thread(campaign.ordinary_offer, uid)
+        if offer:
+            nonce = secrets.token_hex(8)
+            await state.set_data({"nonce": nonce, "uid": uid, "offer": {"nonce": nonce, "checkout": offer}})
+            await state.set_state(NewMeStates.choose)
+            await message.answer(
+                "У вас уже сформирована ссылка на оплату без скидки.\n"
+                "Хотите применить промокод и получить скидку 15%?",
+                reply_markup=inline_keyboard([
+                    [InlineKeyboardButton(text="Применить скидку 15%", callback_data=f"nm:{nonce}:apply")],
+                    [InlineKeyboardButton(text="Оставить прежнюю оплату", callback_data=f"nm:{nonce}:keep")],
+                ]),
+            )
+            return
+        await show_newme_tariffs(message, state, campaign, uid)
     except Exception as exc:
         await newme_error(message, exc)
-        return
+
+
+async def show_newme_tariffs(message, state, campaign, uid, replace=None):
+    labels = []
+    for code in newme27.DAYS:
+        _, original, total = await asyncio.to_thread(campaign.price, code)
+        labels.append(f"{newme27.LABEL[code]}: {newme27.format_eur(original)} → "
+                      f"{newme27.format_eur(total)}, экономия {newme27.format_eur(original-total)}")
     nonce = secrets.token_hex(8)
-    await state.set_data({"nonce": nonce, "uid": uid})
+    await state.set_data({"nonce": nonce, "uid": uid, "replace": replace})
     await state.set_state(NewMeStates.choose)
     await message.answer("NEWME27: скидка 15% на одну покупку до 31.12.2026 включительно (МСК).\n"
                          + "\n".join(labels), reply_markup=inline_keyboard([
@@ -11479,10 +11496,24 @@ async def newme_select(callback: types.CallbackQuery, state: FSMContext):
     action = parts[2]
     campaign = newme_campaign()
     try:
+        replace = data.get("replace")
+        if data.get("offer"):
+            newme27.require(action in ("apply", "keep"), "changed")
+            offer = await state.storage.consume_data_value_once(state.key, "offer", "nonce", parts[1])
+            newme27.require(offer, "changed")
+            if action == "keep":
+                await state.clear()
+                await callback.message.edit_text("Прежняя ссылка на оплату оставлена без изменений.")
+                return
+            replace = offer["checkout"]
+            action = replace["tariff"]
+            if action not in newme27.DAYS:
+                await show_newme_tariffs(callback.message, state, campaign, uid, replace)
+                return
         if action == "pay":
             q = data.get("quote")
             newme27.require(q and q["uid"] == uid)
-            url = await asyncio.to_thread(campaign.checkout, q)
+            url = await asyncio.to_thread(campaign.checkout, q, replace=replace)
             current = await asyncio.to_thread(campaign.current, uid)
             newme27.require(current and current["state"] == "open", "reserved")
             await callback.message.answer("Оплатите заказ по ссылке. Банк сначала зарезервирует сумму.",
@@ -11496,7 +11527,7 @@ async def newme_select(callback: types.CallbackQuery, state: FSMContext):
             code = action
         q = await asyncio.to_thread(campaign.quote, uid, code, action == "renew")
         nonce = secrets.token_hex(8)
-        await state.set_data({"nonce": nonce, "uid": uid, "quote": q})
+        await state.set_data({"nonce": nonce, "uid": uid, "quote": q, "replace": replace})
         await state.set_state(NewMeStates.confirm)
         confirmation = "Подтверждаю условия и перехожу к оплате"
         if not q["sub"]:
@@ -11507,7 +11538,10 @@ async def newme_select(callback: types.CallbackQuery, state: FSMContext):
             option = "once" if q["renew"] else "renew"
             label = "Без автопродления" if q["renew"] else "Выбрать регулярное продление"
             rows.append([InlineKeyboardButton(text=label, callback_data=f"nm:{nonce}:{option}")])
-        await callback.message.edit_text(newme27.description(q), reply_markup=inline_keyboard(rows))
+        text = newme27.description(q)
+        if replace:
+            text += "\nПосле подтверждения прежняя ссылка будет закрыта и заменена ссылкой со скидкой."
+        await callback.message.edit_text(text, reply_markup=inline_keyboard(rows))
     except Exception as exc:
         await newme_error(callback.message, exc)
 
@@ -21291,7 +21325,11 @@ async def stripe_webhook(request):
                     "expired" if event_type == 'checkout.session.expired' else "failed",
                     error_text=event_type,
                 )
-                if user_id:
+                replaced = (
+                    event_type == "checkout.session.expired" and session_id
+                    and stripe_value(event, "request", "idempotency_key") == newme27.switch_key(session_id)
+                )
+                if user_id and not replaced:
                     enqueue_stripe_user_message(
                         cur,
                         event_id,
@@ -21309,7 +21347,7 @@ async def stripe_webhook(request):
                         safe_log_id(event_id),
                         safe_log_id(session_id),
                         user_id or "unknown",
-                        bool(user_id),
+                        bool(user_id and not replaced),
                     )
                 else:
                     enqueue_admin_payment_problem_safely(
