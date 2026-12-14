@@ -891,8 +891,8 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
             "sent_last_24h": 1,
         })
         self.assertEqual(dashboard["system"]["migrations"], {
-            "count": 40,
-            "latest": "0039_renewal_notification_history",
+            "count": 41,
+            "latest": "0040_newme27",
         })
         self.assertEqual(dashboard["system"]["scheduler"], {
             "known_jobs": 9,
@@ -2448,7 +2448,7 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
     def test_empty_database_migrations_versions_checksums_and_idempotency(self):
         run_migrations(self.get_conn)
         migrations = load_migrations()
-        self.assertEqual(len(migrations), 40)
+        self.assertEqual(len(migrations), 41)
         rows = self.query_all("SELECT version, checksum, baseline FROM schema_migrations ORDER BY version")
         self.assertEqual([(m["version"], m["checksum"], False) for m in migrations], rows)
         self.assertEqual(self.query_one("""
@@ -3386,7 +3386,7 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
 
         upgraded = run_migrations(self.get_conn)
         self.assertIn("0038_zoom_v2_authorization_durability", upgraded["applied"])
-        self.assertEqual(upgraded["applied"][-1], "0039_renewal_notification_history")
+        self.assertEqual(upgraded["applied"][-1], "0040_newme27")
         self.assertEqual(self.query_one(
             "SELECT checksum FROM schema_migrations "
             "WHERE version='0036_zoom_v2_access_gating'"
@@ -3435,7 +3435,7 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
         )
         result = run_migrations(self.get_conn)
         self.assertIn("0038_zoom_v2_authorization_durability", result["applied"])
-        self.assertEqual(result["applied"][-1], "0039_renewal_notification_history")
+        self.assertEqual(result["applied"][-1], "0040_newme27")
         self.assertEqual(self.query_one(
             "SELECT title,status,booking_model FROM bookable_classes WHERE class_id=%s",
             (legacy["class_id"],),
@@ -14037,10 +14037,10 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
         removal_incident = system["removals"]["latest_retryable_incident"]
         self.assertTrue(removal_incident.startswith("removal:"))
         self.assertEqual(system["database"], {"pool_available": 4, "pool_used": 1})
-        self.assertEqual(system["migrations"]["count"], 40)
+        self.assertEqual(system["migrations"]["count"], 41)
         self.assertEqual(
             system["migrations"]["latest"],
-            "0039_renewal_notification_history",
+            "0040_newme27",
         )
         self.assertLessEqual(len(system["scheduler"]["recent_runs"]), 20)
         system_json = json.dumps(system)

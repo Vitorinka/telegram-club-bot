@@ -1071,6 +1071,28 @@ MIGRATION_BASELINE_REQUIREMENTS = {
             },
         },
     },
+    "0040_newme27": {
+        "tables": ("newme27_orders",),
+        "columns": {"newme27_orders": (
+            "order_id", "telegram_id", "state", "quote", "tariff", "kind", "created_at",
+            "original_minor", "discount_minor", "total_minor", "currency", "previous_expiry",
+            "new_expiry", "customer_id", "subscription_id", "session_id", "payment_id",
+            "paid_at", "next_check", "review_reason",
+        )},
+        "indexes": {
+            "newme27_one_order_per_user": {
+                "table": "newme27_orders", "columns": ("telegram_id",),
+                "predicate": "state <> ALL (ARRAY['expired'::text, 'cancelled'::text])",
+            },
+            "newme27_due": {
+                "table": "newme27_orders", "columns": ("next_check",), "unique": False,
+                "predicate": "state = ANY (ARRAY['creating'::text, 'open'::text, 'capturing'::text, 'paid'::text])",
+            },
+            "newme27_orders_pkey": {"table": "newme27_orders", "columns": ("order_id",)},
+            "newme27_orders_session_id_key": {"table": "newme27_orders", "columns": ("session_id",)},
+            "newme27_orders_payment_id_key": {"table": "newme27_orders", "columns": ("payment_id",)},
+        },
+    },
     "0039_renewal_notification_history": {
         "tables": ("message_delivery_events",),
         "columns": {
@@ -1276,6 +1298,7 @@ def index_structure_matches(cur, index_name, table, columns, unique=True, predic
         JOIN pg_attribute a ON a.attrelid = tbl.oid AND a.attnum = ord.attnum
         WHERE ns.nspname = 'public'
           AND idx.relname = %s
+          AND i.indisvalid AND i.indisready AND i.indexprs IS NULL
           AND tbl.relname = %s
         GROUP BY i.indisunique, i.indpred, i.indrelid
         """,
@@ -1308,6 +1331,7 @@ def equivalent_index_structure_exists(cur, table, columns, unique=True, predicat
         JOIN pg_attribute a ON a.attrelid = tbl.oid AND a.attnum = ord.attnum
         WHERE ns.nspname = 'public'
           AND tbl.relname = %s
+          AND i.indisvalid AND i.indisready AND i.indexprs IS NULL
         GROUP BY idx.relname, i.indisunique, i.indpred, i.indrelid
         """,
         (table,),
@@ -1468,6 +1492,12 @@ def apply_migration(cur, migration):
     )
 
 
+def verify_order_guards(cur, version):
+    # IF NOT EXISTS and a matching migration checksum cannot detect index drift.
+    if version == "0040_newme27" and not migration_schema_matches(cur, version):
+        raise MigrationError("Invalid NEWME27 order guards")
+
+
 def run_migrations(get_conn, migrations_dir=MIGRATIONS_DIR):
     migrations = load_migrations(migrations_dir)
     conn = get_conn()
@@ -1494,6 +1524,7 @@ def run_migrations(get_conn, migrations_dir=MIGRATIONS_DIR):
             if existing_checksum:
                 if existing_checksum != migration["checksum"]:
                     raise MigrationError(f"Checksum mismatch for migration {migration['version']}")
+                verify_order_guards(cur, migration["version"])
                 continue
             if MIGRATION_BASELINE_REQUIREMENTS.get(migration["version"], {}).get("requires_stripe_identity_clean"):
                 assert_no_stripe_identity_conflicts(cur)
@@ -1501,6 +1532,7 @@ def run_migrations(get_conn, migrations_dir=MIGRATIONS_DIR):
                 assert_no_payment_integrity_duplicates(cur)
             try:
                 apply_migration(cur, migration)
+                verify_order_guards(cur, migration["version"])
                 conn.commit()
                 applied[migration["version"]] = migration["checksum"]
             except Exception:
