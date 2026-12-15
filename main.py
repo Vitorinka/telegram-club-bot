@@ -13,6 +13,7 @@ import shutil
 import stripe
 import newme27
 import subscription_refund_scan
+import admin_notices as notices
 import psycopg2
 import uuid
 from psycopg2 import pool as psycopg2_pool
@@ -2361,15 +2362,20 @@ def enqueue_gift_text_delivery(cur, public_reference, telegram_id, purpose, text
     )
 
 
-def enqueue_gift_admin_delivery(cur, public_reference, purpose, text, severity="INFO"):
+def private_admin_ids():
+    return tuple(dict.fromkeys(uid for uid in ADMIN_IDS if int(uid) > 0))
+
+
+def enqueue_gift_admin_delivery(cur, public_reference, purpose, text, severity="INFO", *, occurrence=None):
     count = 0
-    for admin_id in ADMIN_IDS:
+    for admin_id in private_admin_ids():
         if enqueue_gift_text_delivery(
             cur,
-            public_reference,
+            public_reference if occurrence is None else f"{public_reference}:{occurrence}",
             int(admin_id),
             purpose,
-            text,
+            notices.html(text),
+            parse_mode="HTML",
             severity=severity,
             safe_ref=public_reference,
         ):
@@ -2395,11 +2401,7 @@ def enqueue_gift_certificate_failure_notices(public_reference, telegram_id, gift
             cur,
             public_reference,
             "gift_admin_certificate_problem",
-            gift_admin_text(
-                "⚠️ Gift certificate delivery problem",
-                gift_row,
-                extra="Платёж и ссылка активации сохранены; требуется проверить локальный рендеринг или доставку Telegram.",
-            ),
+            gift_admin_text("delivery", gift_row),
             severity="CRITICAL",
         )
         conn.commit()
@@ -2750,7 +2752,7 @@ async def safely_cancel_gift_checkout(public_reference, actor_id=None, source="g
             "gift_status": current_status,
             "admin_message": (
                 "❌ Оплаченный подарок нельзя отменить локально.\n\n"
-                "Оформите возврат в Stripe; после этого состояние изменит refund webhook."
+                "Если нужен возврат, оформите его в Stripe. Бот обновит состояние после подтверждения."
             ),
         }
     if current_status == "payment_pending":
@@ -2770,7 +2772,7 @@ async def safely_cancel_gift_checkout(public_reference, actor_id=None, source="g
             if not updated:
                 local_conn.rollback()
                 return {"status": "failed", "reason": "gift_cancel_state_changed", "public_reference": public_reference}
-            enqueue_gift_admin_delivery(local_cur, public_reference, "gift_admin_problem", gift_admin_text("🎁 Gift checkout cancelled", updated))
+            enqueue_gift_admin_delivery(local_cur, public_reference, "gift_admin_problem", gift_admin_text("cancelled", updated))
             local_conn.commit()
             return {"status": "completed", "public_reference": public_reference, "gift_status": "cancelled"}
         finally:
@@ -2793,7 +2795,7 @@ async def safely_cancel_gift_checkout(public_reference, actor_id=None, source="g
             "reason": "stripe_checkout_not_expired",
             "public_reference": public_reference,
             "gift_status": current_status,
-            "admin_message": "❌ Stripe Checkout Session не перешла в expired. Подарок не изменён.",
+            "admin_message": "❌ Stripe не подтвердил закрытие ссылки на оплату. Подарок не изменён. Проверьте заказ.",
         }
 
     update_conn = get_db_conn()
@@ -2830,7 +2832,7 @@ async def safely_cancel_gift_checkout(public_reference, actor_id=None, source="g
             update_conn.rollback()
             return {"status": "failed", "reason": "gift_cancel_state_changed", "public_reference": public_reference}
         record_gift_event(update_cur, updated, "gift_cancelled", actor_id, source=source)
-        enqueue_gift_admin_delivery(update_cur, public_reference, "gift_admin_problem", gift_admin_text("🎁 Gift checkout cancelled", updated))
+        enqueue_gift_admin_delivery(update_cur, public_reference, "gift_admin_problem", gift_admin_text("cancelled", updated))
         update_conn.commit()
         return {"status": "completed", "public_reference": public_reference, "gift_status": "cancelled"}
     finally:
@@ -2980,7 +2982,7 @@ def apply_gift_refund_event(cur, event_id, event_type, event_object, gift_row):
             cur,
             updated["public_reference"],
             "gift_admin_refund",
-            gift_admin_text("🎁 Gift refunded before redemption", updated, extra=f"event: {event_type}"),
+            gift_admin_text("refunded", dict(updated, refund_amount=refund_amount)),
             severity="WARNING",
         )
         return updated
@@ -3002,7 +3004,7 @@ def apply_gift_refund_event(cur, event_id, event_type, event_object, gift_row):
             cur,
             updated["public_reference"],
             "gift_admin_refund",
-            gift_admin_text("🚨 Gift refund requires manual review", updated, extra=f"event: {event_type}; auto revoke: no"),
+            gift_admin_text("review", dict(updated, refund_amount=refund_amount)),
             severity="CRITICAL",
         )
     return updated
@@ -3078,26 +3080,6 @@ def subscription_refund_proof_from_event(event_type, event_object):
 
 async def enrich_subscription_refund_proof(proof):
     return await asyncio.to_thread(subscription_refund_scan.webhook_proof, stripe, proof)
-
-
-def subscription_refund_review_text(proof, reason, telegram_id=None):
-    action = (
-        "Проверьте автопродление в Stripe до следующего списания. Подписка не отменена."
-        if reason == "check_stripe_auto_renewal"
-        else "Сверьте возврат, оплаченный период и другие основания доступа."
-    )
-    return (
-        "🚨 Refund requires manual review\n\n"
-        f"{action}\n"
-        f"reason: {reason}\n"
-        f"telegram_id: {telegram_id if telegram_id is not None else 'unknown'}\n"
-        f"refund_id: {safe_log_id(proof.get('refund_id')) or 'none'}\n"
-        f"charge_id: {safe_log_id(proof.get('charge_id')) or 'none'}\n"
-        f"payment_intent_id: {safe_log_id(proof.get('payment_intent_id')) or 'none'}\n"
-        f"invoice_id: {safe_log_id(proof.get('invoice_id')) or 'none'}\n"
-        f"subscription_id: {safe_log_id(proof.get('subscription_id')) or 'none'}\n"
-        "access_changed: false"
-    )
 
 
 def insert_subscription_refund_reconciliation(
@@ -3254,7 +3236,7 @@ def enqueue_subscription_refund_review(cur, event_id, proof, reason, telegram_id
         cur,
         "refund-review:" + safe_delivery_hash(proof["reconciliation_key"] + ":" + reason),
         "subscription_refund_review_required",
-        subscription_refund_review_text(proof, reason, telegram_id),
+        notices.refund_review(notices.person(cur, telegram_id), proof, reason),
         severity="CRITICAL",
         category="subscription_refund_review_required",
         safe_ref=safe_admin_context_reference("subscription_refund_review", event_id, proof.get("refund_id"), proof.get("charge_id")),
@@ -3693,14 +3675,7 @@ def apply_subscription_refund_reconciliation(cur, event_id, proof, source="strip
         cur,
         event_id,
         "subscription_refund_access_revoked",
-        "✅ Subscription refund reconciled\n\n"
-        f"telegram_id: {telegram_id}\n"
-        f"refund_id: {safe_log_id(proof.get('refund_id')) or 'none'}\n"
-        f"subscription_id: {safe_log_id(payment_subscription_id)}\n"
-        f"old_expiry: {old_expiry or 'none'}\n"
-        f"new_expiry: {new_expiry}\n"
-        f"cancelled_deliveries: {cancelled_deliveries}\n"
-        "group_removal: queued",
+        notices.refund(notices.person(cur, telegram_id), proof, old_expiry, now),
         severity="CRITICAL",
         category="subscription_refund_access_revoked",
         safe_ref=safe_admin_context_reference("subscription_refund_revoked", event_id, proof.get("refund_id"), proof.get("charge_id"), telegram_id),
@@ -3798,26 +3773,8 @@ async def gift_recipient_subscription_state(recipient_telegram_id):
     }
 
 
-def gift_admin_text(title, row, extra=None):
-    status_labels = {
-        "paid_unclaimed": "paid, awaiting activation",
-        "reserved": "reserved for safe application",
-        "redeemed": "redeemed",
-        "cancelled": "cancelled",
-        "refunded": "refunded",
-        "review_required": "manual review required",
-    }
-    text = (
-        f"{title}\n\n"
-        f"Gift ref: {safe_log_id(row['public_reference'])}\n"
-        f"Purchaser: {safe_log_id(row['purchaser_telegram_id'])}\n"
-        f"Recipient: {safe_log_id(row.get('recipient_telegram_id')) if row.get('recipient_telegram_id') else 'not yet claimed'}\n"
-        f"Tariff: {gift_tariff_label(row['tariff_code'])}\n"
-        f"Status: {status_labels.get(row['status'], 'unknown')}"
-    )
-    if extra:
-        text += f"\n{extra}"
-    return text
+def gift_admin_text(kind, row):
+    return notices.gift(kind, row)
 
 
 def reserved_gift_quote(cur, gift_id):
@@ -3936,11 +3893,8 @@ def mark_gift_paid_and_enqueue(cur, event_id, event_type, session, line_item, pr
                 cur,
                 review_row["public_reference"],
                 "gift_admin_problem",
-                gift_admin_text(
-                    "🚨 CRITICAL gift payment needs manual review",
-                    review_row,
-                    extra="Paid webhook arrived after terminal gift status. Payment was recorded but gift activation was not treated as ordinary success.",
-                ),
+                gift_admin_text("late", review_row),
+                occurrence="late",
                 severity="CRITICAL",
             )
             return review_row
@@ -3978,7 +3932,7 @@ def mark_gift_paid_and_enqueue(cur, event_id, event_type, session, line_item, pr
         cur,
         updated["public_reference"],
         "gift_admin_success",
-        gift_admin_text("🎁 Gift payment succeeded", updated),
+        gift_admin_text("paid", updated),
         severity="INFO",
     )
     return updated
@@ -4146,7 +4100,7 @@ def apply_gift_access_in_transaction(
         cur,
         redeemed["public_reference"],
         "gift_admin_redeemed",
-        gift_admin_text("🎁 Gift redeemed", redeemed, extra=f"new_expiry: {new_expiry}"),
+        gift_admin_text("redeemed", redeemed),
     )
     return redeemed, "redeemed", new_expiry
 
@@ -4196,30 +4150,35 @@ def payment_success_purpose(payment_kind, was_payment_failed=False):
 
 PAYMENT_PROBLEM_LABELS = {
     "checkout_creation_failed": "не удалось создать ссылку оплаты",
+    "checkout_session_retrieve_failed": "не удалось проверить действующую ссылку в Stripe",
+    "checkout_session_missing_url": "Stripe не вернул ссылку на оплату",
     "checkout_expired": "ссылка оплаты истекла",
-    "checkout_async_payment_failed": "асинхронная оплата не прошла",
+    "checkout_async_payment_failed": "отложенный платёж не прошёл",
     "card_declined": "банк отклонил карту",
     "insufficient_funds": "недостаточно средств",
     "authentication_required": "требуется подтверждение оплаты",
-    "invoice_payment_failed": "Stripe сообщил об ошибке оплаты invoice",
-    "stale_historical_invoice": "старый invoice безопасно проигнорирован",
-    "customer_subscription_conflict": "конфликт Stripe customer/subscription",
-    "missing_subscription_identity": "не найдена Stripe subscription identity",
-    "invalid_checkout_metadata": "некорректные данные Checkout",
-    "missing_subscription_period": "не найден срок периода подписки",
-    "stripe_api_unavailable": "Stripe API временно недоступен",
-    "webhook_processing_failed": "ошибка обработки Stripe webhook",
-    "unknown_payment_error": "неизвестная ошибка оплаты",
+    "invoice_payment_failed": "Stripe сообщил, что оплата по счёту не прошла",
+    "stale_historical_invoice": "счёт относится к прошлому периоду",
+    "customer_subscription_conflict": "данные подписки не совпадают с профилем",
+    "missing_subscription_identity": "не удалось определить владельца подписки",
+    "invalid_checkout_metadata": "не удалось проверить данные заказа",
+    "missing_subscription_period": "не удалось подтвердить срок подписки",
+    "stripe_api_unavailable": "Stripe временно недоступен",
+    "webhook_processing_failed": "не удалось обработать уведомление Stripe",
+    "unknown_payment_error": "причина пока не установлена",
 }
 
 PAYMENT_STAGE_LABELS = {
-    "checkout_creation": "создание Checkout",
-    "checkout_completed": "завершение Checkout",
-    "checkout_expired": "Checkout истёк",
-    "checkout_async_payment_failed": "асинхронная оплата Checkout",
-    "invoice_payment_succeeded": "успешный invoice",
-    "invoice_payment_failed": "ошибка invoice",
-    "webhook": "Stripe webhook",
+    "checkout_creation": "подготовка ссылки на оплату",
+    "checkout_completed": "проверка оплаты",
+    "checkout_expired": "истечение срока ссылки",
+    "checkout_async_payment_failed": "отложенный платёж",
+    "checkout_async_payment_succeeded": "подтверждение отложенного платежа",
+    "invoice_payment_succeeded": "зачисление оплаты по счёту",
+    "invoice_payment_failed": "обработка отказа в оплате",
+    "gift_access": "оформление подарка",
+    "refund_webhook": "сверка возврата",
+    "webhook": "синхронизация со Stripe",
 }
 
 
@@ -4289,57 +4248,66 @@ def stripe_failure_code_from_invoice(invoice):
     return next((code for code in candidates if code), None)
 
 
-def build_admin_payment_success_text(purpose, telegram_id, tariff, amount, currency, effective_expiry, payment_ref):
-    return (
-        "✅ Оплата подтверждена\n\n"
-        f"Тип: {admin_payment_kind_label(purpose)}\n"
-        f"Пользователь: {telegram_id if telegram_id is not None else 'не определён'}\n"
-        f"Тариф: {tariff or 'не определён'}\n"
-        f"Сумма: {format_admin_amount(amount, currency)}\n"
-        f"Доступ до: {admin_access_date(effective_expiry)}\n"
-        f"Payment ref: {payment_ref}"
-    )
-
-
-def build_admin_payment_problem_text(
-    stage,
-    telegram_id,
-    problem,
-    stripe_retry="неизвестно",
-    recovery_reminder="неизвестно",
-    safe_ref=None,
-    note=None,
-):
-    text = (
-        "⚠️ Оплата не завершена\n\n"
-        f"Этап: {PAYMENT_STAGE_LABELS.get(stage, stage)}\n"
-        f"Пользователь: {telegram_id if telegram_id is not None else 'не определён'}\n"
-        f"Причина: {problem['label']}\n"
-        f"Автоматический повтор Stripe: {stripe_retry}\n"
-        f"Напоминание через 24 часа: {recovery_reminder}\n"
-        f"Error ref: {safe_ref or 'не определён'}"
-    )
-    if note:
-        text += f"\n\n{note}"
-    return text
+def build_admin_payment_problem_text(stage, name, problem, purpose, amount, currency, next_attempt, grace_until):
+    title = "⚠️ Операция требует проверки"
+    action = "Проверьте платёж и срок доступа в Stripe. Не повторяйте списание вручную."
+    if purpose == "invoice_payment_failed":
+        title = "⚠️ Платёж не прошёл"
+        action = "Уведомление участнице поставлено в очередь."
+    elif purpose == "checkout_async_payment_failed":
+        title = "⚠️ Отложенный платёж не прошёл"
+        action = "Оплата не подтверждена. Перед новой попыткой проверьте состояние заказа."
+    elif purpose == "stale_historical_invoice":
+        title = "ℹ️ Получено уведомление по старому счёту"
+        action = "Текущий доступ не менялся. Вмешательство не требуется."
+    elif purpose in ("checkout_invalid_identity", "checkout_async_success_invalid_identity"):
+        action = "Доступ не выдан. Не удалось определить владельца заказа. Сверьте профиль и платёж."
+    elif purpose in ("invalid_checkout_metadata", "checkout_async_success_invalid_metadata"):
+        action = "Доступ не выдан. Срок абонемента не подтверждён. Сверьте заказ с тарифом."
+    elif purpose == "checkout_paid_session_row_review_required":
+        action = "Доступ не выдан. Не найден соответствующий заказ. Проверьте владельца, сумму и тариф."
+    elif purpose in ("checkout_payment_status_review_required", "checkout_async_success_payment_status_review_required"):
+        action = "Доступ не выдан. Статус платежа не подтверждён. Проверьте оплату в Stripe."
+    elif "identity_conflict" in purpose or purpose == "customer_subscription_conflict":
+        title = "⚠️ Не совпадают данные подписки"
+        action = "Проверьте владельца подписки в Stripe и в боте. Автоматическая привязка остановлена."
+    elif purpose.endswith("_unlinked"):
+        title = "⚠️ Не найдена участница для операции Stripe"
+        action = "Сверьте владельца платежа и профиль участницы до изменения доступа."
+    elif purpose.startswith("gift_"):
+        title = "⚠️ Не удалось подтвердить оформление подарка"
+        action = "Проверьте настройки подарка, платёж в Stripe и статус сертификата."
+    elif purpose.startswith("subscription_refund_"):
+        title = "⚠️ Не удалось проверить возврат"
+        action = "Сверьте возврат с оплаченным периодом в Stripe. Не оформляйте возврат повторно."
+    return notices.notice(title, [
+        ("Участница", name), ("Этап", PAYMENT_STAGE_LABELS.get(stage, "синхронизация со Stripe")),
+        ("Сумма", notices.money(amount, currency)), ("Причина", problem["label"]),
+        ("Следующая попытка оплаты", notices.date(next_attempt, time=True)),
+        ("Льготный период до", notices.date(grace_until, time=True)),
+    ], action)
 
 
 def stripe_admin_event_key(event_id, context_ref):
     return str(event_id) if event_id else f"ctx:{safe_delivery_hash(context_ref)}"
 
 
-def enqueue_stripe_admin_message(cur, event_id, purpose, text, severity="WARNING", category=None, safe_ref=None):
+def enqueue_stripe_admin_message(cur, event_id, purpose, text, severity="WARNING", category=None, safe_ref=None,
+                                 confirm_member_id=None, confirmation_warning=None):
     count = 0
     event_key = stripe_admin_event_key(event_id, safe_ref or purpose)
-    for admin_id in ADMIN_IDS:
+    for admin_id in private_admin_ids():
         if enqueue_message_delivery(
             cur,
             f"stripe-admin:{event_key}:{purpose}:{admin_id}",
             int(admin_id),
             "stripe_admin_message",
             stripe_delivery_payload(
-                text,
+                notices.html(text),
+                parse_mode="HTML",
                 severity=severity,
+                confirm_member_id=confirm_member_id,
+                confirmation_warning=confirmation_warning,
                 category=category,
                 safe_ref=safe_ref,
             ),
@@ -4348,17 +4316,12 @@ def enqueue_stripe_admin_message(cur, event_id, purpose, text, severity="WARNING
     return count
 
 
-def enqueue_admin_payment_success(cur, event_id, purpose, telegram_id, tariff, amount, currency, effective_expiry, payment_ref):
-    logging.info(
-        "ADMIN_NOTIFICATION_SUPPRESSED: category=%s, result=payment_recorded, "
-        "telegram_id=%s, tariff=%s, access_until=%s, payment_ref=%s",
-        purpose,
-        telegram_id,
-        tariff or "unknown",
-        effective_expiry.isoformat() if effective_expiry else "unknown",
-        safe_log_id(payment_ref) or "none",
-    )
-    return 0
+def enqueue_admin_payment_success(cur, event_id, purpose, telegram_id, tariff, amount, currency,
+                                  effective_expiry, payment_ref, paid_at=None):
+    text = notices.payment(purpose, notices.person(cur, telegram_id), tariff, amount, currency,
+                           effective_expiry, paid_at)
+    return enqueue_stripe_admin_message(cur, event_id, purpose, text, severity="INFO",
+                                        category=purpose, safe_ref=payment_ref)
 
 
 def enqueue_admin_payment_problem(
@@ -4375,6 +4338,7 @@ def enqueue_admin_payment_problem(
     safe_ref=None,
     note=None,
     severity="WARNING",
+    amount=None, currency=None, next_attempt=None, grace_until=None,
 ):
     problem = classify_payment_problem(category=category, stripe_code=stripe_code, exception=exception)
     safe_ref = safe_ref or safe_admin_context_reference(purpose, event_id, telegram_id, category, stripe_code, type(exception).__name__ if exception else None)
@@ -4383,13 +4347,7 @@ def enqueue_admin_payment_problem(
         event_id,
         purpose,
         build_admin_payment_problem_text(
-            stage,
-            telegram_id,
-            problem,
-            stripe_retry=stripe_retry,
-            recovery_reminder=recovery_reminder,
-            safe_ref=safe_ref,
-            note=note,
+            stage, notices.person(cur, telegram_id), problem, purpose, amount, currency, next_attempt, grace_until,
         ),
         severity=severity,
         category=problem["category"],
@@ -4443,6 +4401,7 @@ def enqueue_admin_payment_success_safely(
     currency,
     effective_expiry,
     payment_ref,
+    paid_at=None,
 ):
     return enqueue_admin_payment_notification_savepoint(
         cur,
@@ -4456,6 +4415,7 @@ def enqueue_admin_payment_success_safely(
             currency,
             effective_expiry,
             payment_ref,
+            paid_at=paid_at,
         ),
         purpose=purpose,
         category=purpose,
@@ -4979,21 +4939,11 @@ def first_purchase_recovery_tariff_label(value):
 
 
 def build_first_purchase_recovery_admin_sent_text(telegram_id, payload):
-    safe_ref = payload.get("safe_ref") or safe_admin_context_reference(
-        "first_purchase_recovery_sent",
-        telegram_id,
-        payload.get("attempted_at") or payload.get("latest_attempt_at"),
-    )
-    return (
-        "🔁 Повторная попытка оплаты предложена\n\n"
-        f"Пользователь: {telegram_id}\n"
-        f"Последняя попытка: {format_first_purchase_recovery_attempted_at(payload.get('attempted_at'))}\n"
-        f"Этап: {payload.get('stage_label') or 'не определён'}\n"
-        f"Причина: {payload.get('reason_label') or 'не определена'}\n"
-        f"Тариф: {first_purchase_recovery_tariff_label(payload.get('tariff_code'))}\n"
-        "Напоминание: отправлено\n"
-        f"Reference: {safe_ref}"
-    )
+    return notices.notice("🔁 Напоминание об оплате отправлено", [
+        ("Участница", notices.person(None, telegram_id)),
+        ("Последняя попытка", notices.date(payload.get("attempted_at"), time=True)),
+        ("Абонемент", notices.TARIFFS.get(payload.get("tariff_code"))),
+    ])
 
 
 def enqueue_first_purchase_recovery_admin_sent_notices(cur, recovery_delivery_key, telegram_id, payload):
@@ -5611,15 +5561,10 @@ def complete_telegram_unban_compensation(
 
 def enqueue_telegram_unban_manual_alert(cur, delivery_key, telegram_id, reason):
     action_ref = safe_delivery_hash(delivery_key)
-    text = (
-        "HIGH: автоматическая компенсация Telegram ban остановлена.\n\n"
-        f"telegram_id: {int(telegram_id)}\n"
-        f"action_ref: {action_ref}\n"
-        f"Причина: {reason}.\n\n"
-        "Текущий статус участия нужно проверить вручную; бот не будет снимать "
-        "возможный административный ban без подтверждённого происхождения."
-    )
-    for admin_id in ADMIN_IDS:
+    text = notices.notice("⚠️ Проверьте блокировку в Telegram", [
+        ("Участница", notices.person(cur, telegram_id)),
+    ], "Не удалось подтвердить, кто установил блокировку. Бот не снимет её автоматически. Проверьте права участницы в группе.")
+    for admin_id in private_admin_ids():
         enqueue_message_delivery(
             cur,
             f"telegram-unban-manual:{action_ref}:{int(admin_id)}",
@@ -5872,99 +5817,39 @@ def has_restorable_group_access(paid, expiry_date, now=None):
 
 
 def restore_access_admin_message(kind, telegram_id, expiry_date=None, safe_ref=None):
-    expiry_text = expiry_date.strftime("%d.%m.%Y") if expiry_date else "нет"
-    ref_text = f"\nref: {safe_ref}" if safe_ref else ""
-    if kind == "already_member":
-        return (
-            "✅ Доступ подтверждён\n\n"
-            "Пользователь уже находится в закрытом клубе.\n"
-            f"telegram_id: {telegram_id}\n"
-            f"Доступ до: {expiry_text}"
-        )
-    if kind == "queued":
-        return (
-            "✅ Восстановление доступа поставлено в очередь\n\n"
-            f"telegram_id: {telegram_id}\n"
-            f"Доступ до: {expiry_text}\n"
-            "Пользователь получит одноразовую ссылку после повторной проверки."
-        )
-    if kind == "telegram_membership_check_failed":
-        return (
-            "⚠️ Оплаченный период подтверждён, но Telegram-проверка не завершилась\n\n"
-            f"telegram_id: {telegram_id}\n"
-            f"Доступ до: {expiry_text}\n"
-            "Бот не смог проверить, находится ли пользователь в закрытом клубе. "
-            "Проверьте права бота в группе и повторите /restore_access."
-            f"{ref_text}"
-        )
-    if kind == "telegram_unban_failed":
-        return (
-            "⚠️ Оплаченный период подтверждён, но бан не снят\n\n"
-            f"telegram_id: {telegram_id}\n"
-            f"Доступ до: {expiry_text}\n"
-            "Бот не смог снять бан в закрытом клубе. Проверьте права бота и повторите /restore_access."
-            f"{ref_text}"
-        )
-    if kind == "stripe_synced_telegram_check_failed":
-        return (
-            "⚠️ Stripe-данные синхронизированы, но Telegram-проверка не завершилась\n\n"
-            f"telegram_id: {telegram_id}\n"
-            f"Доступ до: {expiry_text}\n"
-            "paid/expiry_date уже обновлены по активной подписке Stripe. "
-            "Бот не смог проверить членство в группе; проверьте права бота и повторите /restore_access."
-            f"{ref_text}"
-        )
-    if kind == "stripe_synced_telegram_unban_failed":
-        return (
-            "⚠️ Stripe-данные синхронизированы, но бан не снят\n\n"
-            f"telegram_id: {telegram_id}\n"
-            f"Доступ до: {expiry_text}\n"
-            "paid/expiry_date уже обновлены по активной подписке Stripe. "
-            "Бот не смог снять бан; проверьте права бота и повторите /restore_access."
-            f"{ref_text}"
-        )
-    if kind == "stripe_unavailable":
-        return (
-            "⚠️ Не удалось проверить активный период в Stripe\n\n"
-            f"telegram_id: {telegram_id}\n"
-            "Данные пользователя не изменены. Повторите /restore_access позже."
-            f"{ref_text}"
-        )
-    if kind == "stripe_period_missing":
-        return (
-            "⚠️ Подписка Stripe активна, но оплаченный период не найден\n\n"
-            f"telegram_id: {telegram_id}\n"
-            "current_period_end отсутствует и paid invoice fallback не дал будущую дату. "
-            "Доступ не восстановлен, delivery не создан."
-        )
-    if kind == "stripe_period_not_future":
-        status_text = safe_ref or "unknown"
-        return (
-            "⚠️ Будущий оплаченный период Stripe не подтверждён\n\n"
-            f"telegram_id: {telegram_id}\n"
-            f"status: {status_text}\n"
-            "Найденный период уже завершился.\n"
-            "Доступ не восстановлен, delivery не создан."
-        )
-    if kind == "stripe_identity_changed":
-        return (
-            "⚠️ Stripe subscription пользователя изменилась во время проверки\n\n"
-            f"telegram_id: {telegram_id}\n"
-            "Данные пользователя не изменены. Повторите команду, чтобы проверить текущую подписку."
-        )
-    if kind == "stripe_not_active":
-        status_text = safe_ref or "unknown"
-        return (
-            "⚠️ Подписка Stripe не активна\n\n"
-            f"telegram_id: {telegram_id}\n"
-            f"status: {status_text}\n"
-            "Доступ не восстановлен, delivery не создан."
-        )
-    return (
-        "❌ Восстановление не выполнено\n\n"
-        "Активный оплаченный период не подтверждён.\n"
-        "Данные пользователя не изменены."
-    )
+    status = {
+        "past_due": "оплата просрочена", "unpaid": "не оплачена", "canceled": "отменена",
+        "active": "активна", "trialing": "пробный период", "paused": "приостановлена",
+        "incomplete": "первая оплата не завершена", "incomplete_expired": "срок первой оплаты истёк",
+    }.get(safe_ref, "не подтверждён")
+    messages = {
+        "already_member": ("✅ Доступ подтверждён", "Участница уже находится в закрытом клубе."),
+        "queued": ("✅ Восстановление доступа поставлено в очередь",
+                   "Участница получит одноразовую ссылку после повторной проверки."),
+        "telegram_membership_check_failed": ("⚠️ Оплаченный период подтверждён, но проверка в Telegram не завершилась",
+                                            "Не удалось проверить участие в группе. Проверьте права бота и повторите восстановление."),
+        "telegram_unban_failed": ("⚠️ Оплаченный период подтверждён, но блокировка не снята",
+                                  "Проверьте права бота и повторите восстановление."),
+        "stripe_synced_telegram_check_failed": ("⚠️ Данные Stripe обновлены, но участие в группе не подтверждено",
+                                               "Проверьте права бота и повторите восстановление."),
+        "stripe_synced_telegram_unban_failed": ("⚠️ Данные Stripe обновлены, но блокировка не снята",
+                                               "Проверьте права бота и повторите восстановление."),
+        "stripe_unavailable": ("⚠️ Не удалось проверить активный период в Stripe",
+                               "Данные не изменены. Повторите проверку позже."),
+        "stripe_period_missing": ("⚠️ Подписка Stripe активна, но оплаченный период не найден",
+                                  "Доступ не восстановлен. Проверьте срок по последнему оплаченному счёту."),
+        "stripe_period_not_future": ("⚠️ Будущий оплаченный период Stripe не подтверждён",
+                                     "Найденный период уже завершился. Доступ не восстановлен. Проверьте последний платёж."),
+        "stripe_identity_changed": ("⚠️ Подписка Stripe изменилась во время проверки",
+                                    "Данные не изменены. Повторите проверку для текущей подписки."),
+        "stripe_not_active": ("⚠️ Подписка Stripe не активна", "Доступ не восстановлен. Проверьте статус подписки в Stripe."),
+    }
+    title, action = messages.get(kind, ("❌ Восстановление не выполнено",
+                                       "Активный оплаченный период не подтверждён. Данные не изменены."))
+    return notices.notice(title, [
+        ("Участница", notices.person(None, telegram_id)), ("Доступ до", notices.date(expiry_date)),
+        ("Статус подписки", status if kind in ("stripe_period_not_future", "stripe_not_active") else None),
+    ], action)
 
 
 def stripe_delivery_reply_markup(payload):
@@ -6129,27 +6014,18 @@ def checkout_preparation_error_ref(error, user_id, sub_type):
     return safe_admin_error_reference("checkout_preparation", error)
 
 
-def build_checkout_reuse_info_text(user_id, sub_type, attempt_count):
-    return (
-        "ℹ️ Повторный запрос ссылки на оплату\n\n"
-        f"Пользователь: {int(user_id)}\n"
-        f"Тариф: {sub_type}\n"
-        f"Попыток за последние 5 минут: {attempt_count}\n\n"
-        "Активная Stripe Checkout ссылка была отправлена пользователю повторно.\n"
-        "Успешной оплаты пока нет.\n\n"
-        "Возможная причина: пользователь вернулся из встроенного браузера Telegram\n"
-        "или повторно нажал кнопку тарифа."
-    )
+def build_checkout_reuse_info_text(user_id, sub_type, attempt_count, cur=None):
+    return notices.notice("ℹ️ Повторный запрос ссылки на оплату", [
+        ("Участница", notices.person(cur, user_id)), ("Абонемент", notices.TARIFFS.get(sub_type)),
+        ("Запросов за последние 5 минут", attempt_count),
+    ], "Действующая ссылка отправлена повторно. Оплата пока не подтверждена. Новую ссылку создавать не нужно.")
 
 
-def build_checkout_preparation_failed_text(user_id, category, safe_ref):
-    return (
-        "⚠️ Не удалось подготовить оплату\n\n"
-        "Этап: Checkout\n"
-        f"Пользователь: {int(user_id)}\n"
-        f"Причина: {category}\n"
-        f"Error ref: {safe_ref}"
-    )
+def build_checkout_preparation_failed_text(user_id, category, safe_ref, cur=None):
+    return notices.notice("⚠️ Не удалось подготовить оплату", [
+        ("Участница", notices.person(cur, user_id)),
+        ("Причина", PAYMENT_PROBLEM_LABELS.get(category, "не удалось подготовить ссылку на оплату")),
+    ], "Проверьте доступность Stripe и состояние заказа перед повторной попыткой.")
 
 
 async def try_enqueue_checkout_preparation_failed_alert(user_id, sub_type, category, safe_ref):
@@ -6162,7 +6038,7 @@ async def try_enqueue_checkout_preparation_failed_alert(user_id, sub_type, categ
             cur,
             None,
             "checkout_preparation_failed",
-            build_checkout_preparation_failed_text(user_id, category, safe_ref),
+            build_checkout_preparation_failed_text(user_id, category, safe_ref, cur),
             severity="WARNING",
             category=category,
             safe_ref=safe_ref,
@@ -6266,7 +6142,7 @@ async def notify_admins_about_checkout_reuse(user_id, sub_type, attempt_count, s
                 cur,
                 None,
                 "checkout_open_reused",
-                build_checkout_reuse_info_text(user_id, sub_type, attempt_count),
+                build_checkout_reuse_info_text(user_id, sub_type, attempt_count, cur),
                 severity="INFO",
                 category="checkout_open_reused",
                 safe_ref=safe_ref,
@@ -6495,9 +6371,9 @@ async def notify_admins(text: str, alert_key=None, severity="WARNING", dedupe_fo
 
     delivered = []
     failed = []
-    for admin_id in ADMIN_IDS:
+    for admin_id in private_admin_ids():
         try:
-            for chunk in split_telegram_text(f"⚠️ {text}"):
+            for chunk in split_telegram_text(text):
                 await bot.send_message(admin_id, chunk)
                 await asyncio.sleep(0.05)
             delivered.append(admin_id)
@@ -6540,18 +6416,9 @@ async def notify_admins(text: str, alert_key=None, severity="WARNING", dedupe_fo
 
 
 async def notify_critical_delivery_failed(telegram_id, event_type, action, error, db_state_note=""):
-    text = (
-        "Не удалось отправить критическое сообщение пользователю.\n\n"
-        f"telegram_id: {telegram_id}\n"
-        f"событие: {event_type}\n"
-        f"действие: {action}\n"
-        f"ошибка: {error}"
-    )
-
-    if db_state_note:
-        text += f"\n{db_state_note}"
-
-    await notify_admins(text)
+    await notify_admins(notices.notice("⚠️ Важное сообщение не доставлено", [
+        ("Участница", notices.person(None, telegram_id)),
+    ], "Проверьте доступность чата с ботом и историю отправок перед повторной отправкой."))
 
 
 async def get_group_member_status_for_payment(telegram_id, source, stripe_event_id=None):
@@ -6960,7 +6827,7 @@ async def send_weekly_admin_report():
     try:
         text, _ = await build_weekly_admin_report(period_start, period_end)
         keyboard = _weekly_report_keyboard(key)
-        for admin_id in ADMIN_IDS:
+        for admin_id in private_admin_ids():
             if admin_id in sent_admin_ids or admin_id in permanent_admin_ids:
                 continue
             try:
@@ -7419,10 +7286,8 @@ async def notify_terminal_free_lesson_delivery_error(delivery_key, delivery_type
     if not decision.get("permanently_failed"):
         return
     await notify_admins(
-        "FREE_LESSON_VIDEO_ID отсутствует. Доставка бесплатного урока стала terminal после лимита попыток.\n\n"
-        f"delivery_type: {delivery_type}\n"
-        f"delivery_hash: {safe_delivery_hash(delivery_key)}\n"
-        f"attempt_count: {attempt_count}",
+        "⚠️ Бесплатный урок не доставлен\n\nВидео не настроено. Попытки исчерпаны. "
+        "Добавьте видео и проверьте очередь отправки.",
         alert_key=f"free_lesson_video_missing:{safe_delivery_hash(delivery_key)}",
         severity="CRITICAL",
     )
@@ -7546,12 +7411,8 @@ async def send_existing_subscription_action(callback, user_id, stripe_subscripti
         "Пожалуйста, напишите администратору."
     )
     await notify_admins(
-        "Checkout заблокирован, потому что у пользователя уже есть Stripe subscription, "
-        "но не удалось создать invoice/billing portal ссылку.\n\n"
-        f"telegram_id: {user_id}\n"
-        f"stripe_customer_id: {safe_log_id(stripe_customer_id) or 'нет'}\n"
-        f"stripe_subscription_id: {safe_log_id(stripe_subscription_id) or 'нет'}\n"
-        f"status: {status or 'нет'}"
+        f"⚠️ Не удалось открыть управление подпиской\n\nУчастница: {notices.person(None, user_id)}\n\n"
+        "В Stripe уже есть подписка. Новая оплата заблокирована. Проверьте подписку и способ оплаты."
     )
     logging.warning(
         "EXISTING_STRIPE_SUBSCRIPTION_FOUND_CHECKOUT_BLOCKED: telegram_id=%s, "
@@ -7879,6 +7740,42 @@ def enqueue_terminal_subscription_removal_cur(
     return cur.fetchone()
 
 
+async def absence_confirmed_for_notice(uid):
+    try:
+        member = await bot.get_chat_member(chat_id=int(GROUP_ID), user_id=int(uid))
+        return member.status in ("left", "kicked")
+    except Exception as error:
+        logging.warning("REMOVAL_NOTICE_CHECK_FAILED: telegram_id=%s error=%s", uid, type(error).__name__)
+        return False
+
+
+def enqueue_removal_notice(cur, uid, cycle, reason, problem=None):
+    purpose = "removal_warning" if problem else "removal_confirmed"
+
+    def enqueue():
+        name = notices.person(cur, uid)
+        return enqueue_stripe_admin_message(
+            cur, "removal:" + safe_delivery_hash(f"{uid}:{cycle}"), purpose,
+            notices.removal(name, reason, problem), severity="WARNING" if problem else "INFO",
+            category=purpose, confirm_member_id=None if problem else uid,
+            confirmation_warning=None if problem else notices.html(notices.removal(name, reason, "membership")),
+        )
+
+    return enqueue_admin_payment_notification_savepoint(cur, enqueue, purpose=purpose)
+
+
+def enqueue_cancellation_notice(cur, uid, subscription_id, expiry, terminal=False):
+    purpose = "subscription_ended" if terminal else "renewal_disabled"
+
+    def enqueue():
+        return enqueue_stripe_admin_message(
+            cur, safe_delivery_hash(f"{uid}:{subscription_id}:{expiry}"), purpose,
+            notices.cancellation(notices.person(cur, uid), expiry, terminal), severity="INFO", category=purpose,
+        )
+
+    return enqueue_admin_payment_notification_savepoint(cur, enqueue, purpose=purpose)
+
+
 def mark_subscription_removal_status(
     cur,
     telegram_id,
@@ -7911,7 +7808,7 @@ def mark_subscription_removal_status(
           AND (%s IS NULL OR owner_id = %s)
           AND (%s IS NULL OR claim_generation = %s)
           AND (%s IS NULL OR status = ANY(%s))
-        RETURNING telegram_id
+        RETURNING telegram_id, reason, revoke_started_at, access_expiry, stripe_subscription_id, telegram_removed_at
         """,
         (
             status,
@@ -7925,7 +7822,20 @@ def mark_subscription_removal_status(
             list(expected_statuses) if expected_statuses else None,
         ),
     )
-    return cur.fetchone() is not None
+    row = cur.fetchone()
+    if row and (status in ("telegram_failed", "db_finalized") or
+                (status == "pending" and error_text == "telegram_admin")):
+        _, reason, revoked_at, expiry, subscription, removed_at = row
+        # Claims change on retry. The revoke timestamp or paid period identifies the cycle.
+        cycle = revoked_at or f"{expiry}:{subscription}"
+        if status == "pending":
+            enqueue_removal_notice(cur, telegram_id, cycle, reason, "telegram_admin")
+        elif status == "telegram_failed":
+            problem = "refund_removal_unconfirmed" if error_text == "refund_removal_unconfirmed" else "telegram_failed"
+            enqueue_removal_notice(cur, telegram_id, cycle, reason, problem)
+        elif removed_at:
+            enqueue_removal_notice(cur, telegram_id, cycle, reason)
+    return row is not None
 
 
 def fetch_subscription_removal_user(telegram_id):
@@ -9008,10 +8918,8 @@ async def refresh_active_stripe_subscription(
         )
         if notify_on_failure:
             await notify_admins(
-                f"Не смогла перепроверить Stripe перед удалением пользователя {telegram_id}.\n"
-                f"subscription_id: {safe_log_id(stripe_subscription_id) or 'нет'}\n"
-                f"Ошибка: временный сбой проверки. ref: {error_ref}\n\n"
-                "Пользователь пока НЕ удален автоматически. Проверьте вручную."
+                f"⚠️ Не удалось проверить подписку в Stripe\n\nУчастница: {notices.person(None, telegram_id)}\n\n"
+                "Исключение приостановлено. Перед ручными действиями проверьте оплату и срок доступа."
             )
         return stripe_removal_recheck_result("STRIPE_CHECK_FAILED")
 
@@ -9179,20 +9087,22 @@ def enqueue_failed_termination_admin_alert(operation_id, telegram_id, category):
     conn = get_db_conn()
     cur = conn.cursor()
     try:
-        for admin_id in ADMIN_IDS:
+        for admin_id in private_admin_ids():
             enqueue_message_delivery(
                 cur,
                 f"failed-subscription-admin:{operation_id}:{category}:{int(admin_id)}",
                 int(admin_id),
                 "stripe_admin_message",
-                {
-                    "text": (
-                        "Failed-subscription termination требует внимания.\n\n"
-                        f"telegram_id: {int(telegram_id)}\n"
-                        f"operation_ref: {safe_log_id(operation_id)}\n"
-                        f"category: {category}"
-                    )
-                },
+                stripe_delivery_payload(
+                    notices.html(notices.notice("⚠️ Отмена подписки требует проверки", [
+                        ("Участница", notices.person(cur, telegram_id)),
+                    ], {
+                        "telegram_admin": "Участница управляет группой. Проверьте права вручную.",
+                        "stripe_cancel_failed": "Stripe не подтвердил отмену. Проверьте возможность повторного списания.",
+                        "telegram_removal_failed": "Не удалось подтвердить исключение. Бот повторит проверку.",
+                    }.get(category, "Проверьте подписку в Stripe и участие в группе перед ручными действиями."))),
+                    parse_mode="HTML",
+                ),
             )
         conn.commit()
     except Exception:
@@ -9717,6 +9627,8 @@ async def terminate_failed_subscription(
                 "Доступ в клуб закрыт. Повторных автоматических списаний по этой подписке больше не будет."
             ),
         )
+        enqueue_removal_notice(finalize_cur, telegram_id, operation_id,
+                               reason if reason == "user_cancelled_after_payment_failure" else "grace_expired")
         finalize_conn.commit()
     except Exception:
         finalize_conn.rollback()
@@ -9833,11 +9745,8 @@ async def cancel_failed_renewal_subscription_after_grace(telegram_id, stripe_sub
             error_ref,
         )
         await notify_admins(
-            "Не удалось отменить Stripe subscription после истечения grace period.\n\n"
-            f"telegram_id: {telegram_id}\n"
-            f"subscription_id: {safe_subscription_id}\n"
-            f"Ошибка: временный сбой отмены. ref: {error_ref}\n\n"
-            "Доступ и участие в группе пока не изменены; scheduler повторит попытку."
+            f"⚠️ Не удалось отменить подписку после льготного периода\n\nУчастница: {notices.person(None, telegram_id)}\n\n"
+            "Доступ и участие в группе сохранены. Бот повторит попытку. Проверьте автопродление в Stripe."
         )
         return "cancel_failed"
 
@@ -10026,15 +9935,10 @@ async def ban_user_logic(telegram_id, cur=None):
             "auto_renew_without_valid_subscription_id",
         )
         await notify_admins(
-            "Пользователь НЕ удален: включен auto_renew, но Stripe-связка неполная.\n\n"
-            f"telegram_id: {telegram_id}\n"
-            f"paid: {paid}\n"
-            f"expiry_date: {expiry_date}\n"
-            f"grace_period_end: {grace_period_end or 'нет'}\n"
-            f"stripe_customer_id: {safe_log_id(stripe_customer_id) or 'нет'}\n"
-            f"stripe_subscription_id: {safe_log_id(stripe_subscription_id) or 'нет'}\n\n"
-            "Нужно вручную проверить Stripe и связать пользователя командой "
-            "/link_stripe_user <telegram_id> <customer_id> <subscription_id>."
+            notices.notice("⚠️ Не удалось связать профиль с подпиской", [
+                ("Участница", notices.person(None, telegram_id)), ("Доступ до", notices.date(expiry_date)),
+                ("Льготный период до", notices.date(grace_period_end)),
+            ], "Автопродление включено. Исключение приостановлено. Проверьте привязку подписки в Stripe.")
         )
         mark_owned("pending", "auto_renew_without_valid_subscription_id")
         return "STRIPE_UNLINKED_REVIEW"
@@ -10158,10 +10062,8 @@ async def ban_user_logic(telegram_id, cur=None):
             )
             error_ref = safe_admin_error_reference("telegram_status_before_removal", e)
             await notify_admins(
-                "Критично: не удалось проверить Telegram-статус перед удалением пользователя.\n\n"
-                f"telegram_id: {telegram_id}\n"
-                f"Ошибка: проверка не выполнена. ref: {error_ref}\n\n"
-                "Пользователь НЕ удалён автоматически."
+                f"⚠️ Исключение приостановлено\n\nУчастница: {notices.person(None, telegram_id)}\n\n"
+                "Не удалось проверить участие в группе. Проверьте статус участницы и права бота."
             )
             mark_owned("pending", f"telegram_status_error: {e}")
             return "telegram_status_error"
@@ -10282,10 +10184,6 @@ async def ban_user_logic(telegram_id, cur=None):
                 "USER_UNBAN_AFTER_REMOVE_FAILED: telegram_id=%s, username=%s, chat_id=%s, reason=%s, error=%s",
                 telegram_id, None, GROUP_ID, reason, str(e), exc_info=True
             )
-            await notify_admins(
-                f"Пользователь {telegram_id} удален из группы, но не удалось снять бан.\n"
-                f"Ошибка: действие не выполнено. ref: {error_ref}"
-            )
             fail_telegram_unban_compensation(unban_compensation, e)
             if ban_performed:
                 if mark_banned_owned() is False:
@@ -10322,7 +10220,7 @@ async def ban_user_logic(telegram_id, cur=None):
         if mark_owned("telegram_removed") is False:
             return "ownership_lost"
         logging.info(
-            "ADMIN_NOTIFICATION_SUPPRESSED: category=expected_access_removal, "
+            "ADMIN_NOTIFICATION_AWAITING_FINALIZATION: category=expected_access_removal, "
             "result=removed, telegram_id=%s, reason=%s, subscription_ref=%s",
             telegram_id,
             reason,
@@ -10334,11 +10232,6 @@ async def ban_user_logic(telegram_id, cur=None):
             telegram_id, None, GROUP_ID, reason, str(e), exc_info=True
         )
         error_ref = safe_admin_error_reference("remove_user_from_group", e)
-        await notify_admins(
-            f"Не удалось удалить пользователя {telegram_id} из группы.\n"
-            f"Ошибка: действие не выполнено. ref: {error_ref}\n\n"
-            "Пользователь мог остаться в группе. Проверьте вручную."
-        )
         fail_telegram_unban_compensation(unban_compensation, e)
         mark_owned("telegram_failed", e)
         status = "kick_failed"
@@ -10548,16 +10441,11 @@ async def check_subscriptions_and_reminders():
 
         lines = [f"\n\n{title}:"]
         for index, user_info in enumerate(users[:10], 1):
-            lines.extend([
-                f"{index}) telegram_id: {user_info['telegram_id']}",
-                f"   username: {report_username(user_info)}",
-                f"   имя: {report_name(user_info)}",
-                f"   подписка до: {fmt_report_dt(user_info.get('subscription_end'))}",
-                f"   stripe_customer_id: {safe_log_id(user_info.get('stripe_customer_id')) or 'нет'}",
-                f"   stripe_subscription_id: {safe_log_id(user_info.get('stripe_subscription_id')) or 'нет'}",
-            ])
-            if user_info.get("reason"):
-                lines.append(f"   причина: {user_info['reason']}")
+            name = report_name(user_info)
+            if name == "нет":
+                name = notices.person(None, user_info["telegram_id"])
+            expiry = notices.date(user_info.get("subscription_end"), time=True)
+            lines.append(f"{index}) {name}" + (f", срок до {expiry}" if expiry else ""))
 
         if len(users) > 10:
             lines.append(f"...и еще {len(users) - 10} пользователей")
@@ -10853,19 +10741,19 @@ async def check_subscriptions_and_reminders():
             f"В льготном периоде: {grace_total}\n"
             f"Напоминаний отправлено: {reminders_sent}\n"
             f"Ошибок напоминаний: {reminder_errors}\n"
-            f"Защищены через Stripe/ошибку Stripe: {stripe_protected}\n"
-            f"Удалены/закрыт доступ: {removed_total}\n"
-            f"Пропущены, доступ уже активен в БД: {active_in_db_skipped}\n"
-            f"Не найдены в БД перед удалением: {not_found_total}\n"
+            f"Сохранён доступ после проверки Stripe: {stripe_protected}\n"
+            f"Доступ прекращён: {removed_total}\n"
+            f"Доступ уже активен: {active_in_db_skipped}\n"
+            f"Не найден профиль: {not_found_total}\n"
             f"Не завершены удаления: {removal_failed_total}\n"
             f"Ошибки отмены Stripe: {stripe_cancellation_errors}\n"
             f"Ошибки Telegram: {telegram_errors}"
         )
 
-    report_text += format_report_section("🛡 Защищены через Stripe / ошибку Stripe", protected_user_details)
+    report_text += format_report_section("🛡 Доступ сохранён после проверки Stripe", protected_user_details)
     report_text += format_report_section("⏳ В льготном периоде", grace_user_details)
-    report_text += format_report_section("⚠️ Просроченные пользователи", expired_user_details)
-    report_text += format_report_section("🚪 Удалены / закрыт доступ", deleted_user_details)
+    report_text += format_report_section("⚠️ Срок истёк", expired_user_details)
+    report_text += format_report_section("🚪 Доступ прекращён", deleted_user_details)
 
     logging.info(
         "SUBSCRIPTION_CHECK_COMPLETED: checked=%s, removed=%s, reminder_errors=%s, "
@@ -11237,12 +11125,12 @@ async def check_free_lesson_followups():
 async def send_db_backup():
     db_url = os.getenv("DATABASE_URL")
     if not db_url:
-        await notify_admins("❌ Ошибка бэкапа: DATABASE_URL не задан!")
+        await notify_admins("❌ Копия не создана. Проверьте настройки подключения к базе данных.")
         return
 
     decision = backup_decision(os.environ)
     if not decision["allowed"]:
-        await notify_admins(f"❌ Ошибка бэкапа: {decision['reason']}")
+        await notify_admins("❌ Копия не создана. Проверьте настройки шифрования и сохранения резервных копий.")
         return
 
     encrypted_filename = None
@@ -11251,8 +11139,8 @@ async def send_db_backup():
         if not decision["telegram_enabled"]:
             await verify_pg_dump_without_file(pg_dump_argv, pg_dump_env)
             await notify_admins(
-                "✅ Дамп БД проверен без записи plaintext-файла, отправка в Telegram отключена "
-                "(BACKUP_TELEGRAM_ENABLED=false)."
+                "ℹ️ Чтение базы для резервного копирования проверено. Копия не сохранена: "
+                "отправка в Telegram отключена. Проверьте наличие внешней резервной копии."
             )
             return
 
@@ -11262,10 +11150,10 @@ async def send_db_backup():
         )
         logging.info("Encrypted database backup prepared for delivery")
 
-        for admin_id in ADMIN_IDS:
+        for admin_id in private_admin_ids():
             try:
                 with open(encrypted_filename, 'rb') as f:
-                    await bot.send_document(admin_id, f, caption=f"📦 Зашифрованный бэкап БД от {datetime.now().strftime('%d.%m.%Y %H:%M')}")
+                    await bot.send_document(admin_id, f, caption=f"📦 Зашифрованная резервная копия базы от {notices.date(datetime.utcnow(), time=True)}")
             except Exception as e:
                 error_ref = safe_admin_error_reference("db_backup_send", e)
                 logging.error(
@@ -11284,13 +11172,13 @@ async def send_db_backup():
             e.stage, e.returncode, error_msg,
         )
         await notify_admins(
-            f"❌ Ошибка создания защищённого бэкапа. Этап: {e.stage}. Подробности в логах."
+            "❌ Не удалось подготовить зашифрованную резервную копию. Проверьте журнал резервного копирования."
         )
 
     except Exception as e:
         error_ref = safe_admin_error_reference("db_backup", e)
         logging.exception("Critical database backup error: error_ref=%s", error_ref)
-        await notify_admins(f"❌ Непредвиденная ошибка бэкапа. ref: {error_ref}")
+        await notify_admins("❌ Резервное копирование не завершено. Проверьте журнал и последнюю сохранённую копию.")
     finally:
         if encrypted_filename and os.path.exists(encrypted_filename):
             os.remove(encrypted_filename)
@@ -11463,8 +11351,11 @@ class NewMeStates(StatesGroup):
 def newme_review(cur, row):
     enqueue_stripe_admin_message(
         cur, row["order_id"], "newme27_review",
-        f"NEWME27: требуется сверка. Пользователь {row['telegram_id']}, "
-        f"заказ {row['order_id']}, причина: {row['review_reason']}.",
+        notices.notice("⚠️ NEWME27: требуется проверка", [
+            ("Участница", notices.person(cur, row["telegram_id"])),
+            ("Абонемент", notices.TARIFFS.get((row.get("quote") or {}).get("tariff"))),
+            ("Сумма заказа", notices.money((row.get("quote") or {}).get("total"), "eur")),
+        ], "Не удалось завершить обработку заказа. Сверьте платёж и срок доступа перед ручными действиями."),
         severity="CRITICAL", category="newme27_review", safe_ref=row["order_id"],
     )
 
@@ -11505,6 +11396,10 @@ def apply_newme_access(cur, row):
         keyboard_kind="subscription_management" if sub else None,
     )
     enqueue_automatic_membership_repair(cur, uid, expiry, ACCESS_RESTORE_SOURCE_AUTO_SYNC)
+    enqueue_admin_payment_success_safely(
+        cur, event, "newme27_paid", uid, q["tariff"], q["total"], "eur", expiry,
+        safe_log_id(event), paid_at=row["paid_at"],
+    )
 
 
 def newme_campaign():
@@ -12014,8 +11909,8 @@ async def schedule_button_handler(message: types.Message, state: FSMContext):
             )
             await message.answer("📅 Не получилось загрузить расписание. Мы уже проверяем файл.")
             await notify_admins(
-                f"⚠️ Не удалось отправить расписание за {month_key}. Запись не удалена. ref: {error_ref}",
-                alert_key=f"club-schedule-send:{month_key}:{error_ref}",
+            f"⚠️ Не удалось отправить расписание за {month_key}. Проверьте публикацию в клубе. Расписание сохранено.",
+            alert_key=f"club-schedule-send:{month_key}",
             )
         return
     await message.answer("📅 Расписание на этот месяц скоро появится.")
@@ -13443,6 +13338,8 @@ async def delete_join_leave_service_messages(message: types.Message):
                 )
             continue
         save_telegram_user_profile(service_user)
+        member_name = notices.clean(getattr(service_user, "full_name", None)) or notices.person(None, service_user_id)
+        join_key = safe_delivery_hash(f"{chat_id}:{message_id}:{service_user_id}")
         if event_type == "user_joined":
             access_active = False
             db_error = False
@@ -13486,10 +13383,9 @@ async def delete_join_leave_service_messages(message: types.Message):
                 )
                 error_ref = safe_admin_error_reference("group_join_access_db", e)
                 await notify_admins(
-                    "Критично: не удалось проверить доступ нового участника группы.\n\n"
-                    f"telegram_id: {service_user_id}\n"
-                    f"Ошибка: проверка не выполнена. ref: {error_ref}\n\n"
-                    "Пользователь оставлен в группе до ручной проверки."
+                    f"⚠️ Не удалось проверить право на вход\n\nУчастница: {member_name}\n\n"
+                    "Участница оставлена в группе. Проверьте оплату и срок доступа.",
+                    alert_key=f"join-access:{join_key}", dedupe_forever=True,
                 )
 
             if (
@@ -13545,10 +13441,9 @@ async def delete_join_leave_service_messages(message: types.Message):
                     )
                     error_ref = safe_admin_error_reference("group_join_telegram_status", e)
                     await notify_admins(
-                        "Критично: не удалось проверить Telegram-статус нового участника группы.\n\n"
-                        f"telegram_id: {service_user_id}\n"
-                        f"Ошибка: проверка не выполнена. ref: {error_ref}\n\n"
-                        "Пользователь оставлен в группе до ручной проверки."
+                        f"⚠️ Не удалось проверить участие в группе\n\nУчастница: {member_name}\n\n"
+                        "Бот не менял состав группы. Проверьте статус в Telegram вручную.",
+                        alert_key=f"join-status:{join_key}", dedupe_forever=True,
                     )
                     continue
                 try:
@@ -13581,9 +13476,10 @@ async def delete_join_leave_service_messages(message: types.Message):
                         "group_member_joined_unauthorized_removed",
                         source="telegram_group",
                     )
+                    absent = await absence_confirmed_for_notice(service_user_id)
                     await notify_admins(
-                        "Удалён пользователь без активного доступа, вошедший в закрытую группу.\n\n"
-                        f"telegram_id: {service_user_id}"
+                        notices.removal(member_name, "unauthorized_join", None if absent else "membership"),
+                        alert_key=f"join-result:{join_key}", dedupe_forever=True,
                     )
                     try:
                         await bot.send_message(
@@ -13601,9 +13497,9 @@ async def delete_join_leave_service_messages(message: types.Message):
                     )
                     error_ref = safe_admin_error_reference("group_join_remove", e)
                     await notify_admins(
-                        "Не удалось удалить из группы пользователя без активного доступа.\n\n"
-                        f"telegram_id: {service_user_id}\n"
-                        f"Ошибка: действие не выполнено. ref: {error_ref}"
+                        f"⚠️ Не удалось исключить участницу без доступа\n\nУчастница: {member_name}\n\n"
+                        "Проверьте участие в группе и права бота.",
+                        alert_key=f"join-failed:{join_key}", dedupe_forever=True,
                     )
             else:
                 await log_access_event(service_user_id, f"group_member_joined_{decision}", source="telegram_group")
@@ -14776,7 +14672,10 @@ async def cancel_subscription(callback: types.CallbackQuery):
         await asyncio.to_thread(stripe.Subscription.modify, sub_id, cancel_at_period_end=True)
         conn = get_db_conn()
         cur = conn.cursor()
-        cur.execute("UPDATE users SET auto_renew = FALSE WHERE telegram_id = %s", (user_id,))
+        cur.execute("UPDATE users SET auto_renew = FALSE WHERE telegram_id = %s RETURNING expiry_date", (user_id,))
+        updated = cur.fetchone()
+        if updated:
+            enqueue_cancellation_notice(cur, user_id, sub_id, updated[0])
         conn.commit()
         cur.close()
         conn.close()
@@ -15114,8 +15013,8 @@ async def broadcast(message: types.Message):
 
     callbacks = admin_action_confirmation_keyboard(action_id)
     kb = inline_keyboard([[
-        InlineKeyboardButton(text="✅ Confirm", callback_data=callbacks["confirm"]),
-        InlineKeyboardButton(text="❌ Cancel", callback_data=callbacks["cancel"]),
+        InlineKeyboardButton(text="✅ Подтвердить", callback_data=callbacks["confirm"]),
+        InlineKeyboardButton(text="❌ Отменить", callback_data=callbacks["cancel"]),
     ]])
     await message.answer(
         "Подтвердите рассылку.\n\n"
@@ -15396,7 +15295,7 @@ async def gift_info_command(message: types.Message, command: CommandObject):
     if not gift_row:
         await message.answer("Подарок не найден.")
         return
-    await message.answer(gift_admin_text("🎁 Gift info", gift_row, extra=f"paid_at: {gift_row.get('paid_at') or 'нет'}\napplied_expiry: {gift_row.get('applied_expiry') or 'нет'}"))
+    await message.answer(gift_admin_text("info", gift_row))
 
 
 @router.message(Command('gift_cancel'), StateFilter('*'))
@@ -15697,7 +15596,7 @@ async def sync_stripe_user_command(message: types.Message, command: CommandObjec
     ) = user
 
     if not stripe_subscription_id:
-        await message.reply("⚠️ У пользователя нет stripe_subscription_id. Синхронизация со Stripe невозможна.")
+        await message.reply("⚠️ Подписка Stripe не привязана. Проверьте профиль участницы.")
         return
 
     try:
@@ -15715,25 +15614,26 @@ async def sync_stripe_user_command(message: types.Message, command: CommandObjec
             type(e).__name__,
             error_ref,
         )
-        await message.reply(f"❌ Ошибка синхронизации. ref: {error_ref}")
+        await message.reply("❌ Сверка не завершена. Проверьте журнал и повторите позже.")
         return
     expiry = result.get("expiry_date")
     if result.get("status") in {"identity_changed", "customer_identity_changed"}:
         await message.reply(
-            "⚠️ Stripe subscription пользователя изменилась во время проверки\n\n"
-            f"telegram_id: {target_user_id}\n"
+            "⚠️ Подписка Stripe изменилась во время проверки\n\n"
+            f"Участница: {notices.person(None, target_user_id)}\n"
             "Данные пользователя не изменены. Повторите /sync_stripe_user, "
             "чтобы проверить текущую подписку."
         )
         return
-    await message.reply(
-        "✅ Stripe-синхронизация завершена\n\n"
-        f"telegram_id: {target_user_id}\n"
-        f"result: {result.get('status')}\n"
-        f"expiry_date: {expiry.strftime('%d.%m.%Y %H:%M') if expiry else 'без изменения'}\n"
-        f"auto_renew: {result.get('auto_renew')}\n"
-        f"stripe_subscription_id: {safe_log_id(stripe_subscription_id)}"
-    )
+    confirmed = result.get("status") in ("pure_stripe", "pure_stripe_legacy", "stripe_with_override", "projection_only")
+    summary = "Срок и автопродление сверены." if result.get("updated") else "Срок и автопродление не менялись."
+    await message.reply(notices.notice(
+        "✅ Сверка со Stripe завершена" if confirmed else "⚠️ Сверка со Stripe требует проверки",
+        [("Участница", notices.person(None, target_user_id)), ("Доступ до", notices.date(expiry, time=True)),
+         ("Автопродление", {True: "включено", False: "отключено"}.get(result.get("auto_renew")))],
+        summary if confirmed else "Не удалось подтвердить все данные. Проверьте подписку и оплаченный период вручную.",
+    ))
+
 
 @router.message(Command('expired_users'), StateFilter('*'))
 @admin_private_only(ADMIN_IDS)
@@ -17169,7 +17069,7 @@ async def admin_billing_portal_user_received(message: types.Message, state: FSMC
             return
         if not user[5]:
             await message.answer(
-                "❌ У пользователя нет Stripe customer. Ссылка на управление оплатой не отправлена."
+                "❌ Не найден профиль участницы в Stripe. Ссылка на управление оплатой не отправлена."
             )
             return
         action_id = make_action_request(
@@ -18099,6 +17999,12 @@ async def stripe_webhook(request):
                             new_expiry,
                             safe_log_id(event_id or session_id),
                         )
+                if is_trial and not has_subscription:
+                    enqueue_admin_payment_success_safely(
+                        cur, event_id, "trial_success", user_id, "sub_trial",
+                        stripe_value(session, "amount_total"), stripe_value(session, "currency"),
+                        new_expiry, safe_log_id(event_id or session_id),
+                    )
                 conn.commit()
                 logging.info(
                     f"Checkout Session marked completed: user_id={user_id}, "
@@ -18266,8 +18172,7 @@ async def stripe_webhook(request):
                             cur,
                             safe_admin_context_reference("gift_missing", event_id, session_id),
                             "gift_admin_problem",
-                            "⚠️ Gift payment webhook received for unknown gift.\n\n"
-                            f"safe_ref: {safe_admin_context_reference('gift_missing', event_id, session_id)}",
+                            "⚠️ Не найден заказ подарка\n\nСверьте платёж в Stripe и заказ перед выдачей сертификата.",
                             severity="CRITICAL",
                         )
                         conn.commit()
@@ -19543,6 +19448,7 @@ async def stripe_webhook(request):
                     stripe_value(invoice, 'currency'),
                     effective_expiry,
                     safe_log_id(invoice_id or event_id),
+                    paid_at=stripe_value(invoice, "status_transitions", "paid_at"),
                 )
                 conn.commit()
                 reset_checkout_retry_state_after_success(telegram_id, "invoice.payment_succeeded")
@@ -20193,11 +20099,8 @@ async def stripe_webhook(request):
                         stripe_retry=stripe_retry_text,
                         recovery_reminder=admin_recovery_reminder_status(immediate_retry_enqueued=True),
                         safe_ref=safe_admin_context_reference("invoice_payment_failed", event_id, invoice_id, sub_id),
-                        note=(
-                            f"next_payment_attempt: {'известен' if next_payment_attempt else 'отсутствует'}\n"
-                            f"grace period: {'создан' if grace_until else 'не создан'}\n"
-                            "payment_failed message: поставлено в outbox"
-                        ),
+                        amount=stripe_value(invoice, "amount_due"), currency=stripe_value(invoice, "currency"),
+                        next_attempt=next_payment_attempt, grace_until=grace_until,
                     )
                 else:
                     logging.warning(
@@ -20370,6 +20273,8 @@ async def stripe_webhook(request):
                         """, (sub_id,))
                         row = cur.fetchone()
                     mark_stripe_link_subscription_terminal(cur, sub_id, status or "canceled")
+                    if row and not failed_termination_owner and not failed_termination_tombstone:
+                        enqueue_cancellation_notice(cur, row[0], sub_id, row[2], terminal=True)
                     conn.commit()
                 except Exception:
                     if conn:
@@ -20951,6 +20856,7 @@ async def stripe_webhook(request):
                         sub_id,
                         f"status={status}; cancel_at_period_end=True",
                     ))
+                    enqueue_cancellation_notice(cur, row[0], sub_id, row[2])
                 try:
                     conn.commit()
                 except Exception:
@@ -21519,7 +21425,7 @@ async def stripe_webhook(request):
                                     cur,
                                     updated_gift["public_reference"],
                                     "gift_admin_problem",
-                                    gift_admin_text("⚠️ Gift checkout did not complete", updated_gift, extra=f"event: {event_type}"),
+                                    gift_admin_text("failed", updated_gift),
                                     severity="WARNING",
                                 )
                         else:
@@ -22374,7 +22280,7 @@ async def execute_confirmed_billing_portal_resend(payload):
         return {
             "status": "failed",
             "admin_message": (
-                "❌ У пользователя нет Stripe customer. "
+                "❌ Не найден профиль участницы в Stripe. "
                 "Ссылка на управление оплатой не отправлена."
             ),
         }
@@ -22385,8 +22291,7 @@ async def execute_confirmed_billing_portal_resend(payload):
         return {
             "status": "failed",
             "admin_message": (
-                "❌ Не удалось создать ссылку Stripe Billing Portal. "
-                f"Действие не выполнено. ref: {safe_ref}"
+                "❌ Не удалось создать ссылку управления оплатой. Проверьте профиль в Stripe."
             ),
         }
 
@@ -22424,7 +22329,7 @@ async def execute_confirmed_billing_portal_resend(payload):
             "status": "failed",
             "admin_message": (
                 "❌ Ссылка создана, но сообщение пользователю не доставлено. "
-                f"Действие не выполнено. ref: {safe_ref}"
+                "Проверьте доступность чата с ботом."
             ),
         }
 
@@ -22436,7 +22341,7 @@ async def execute_confirmed_billing_portal_resend(payload):
     )
     return {
         "status": "completed",
-        "admin_message": f"✅ Ссылка на обновление способа оплаты отправлена пользователю {telegram_id}.",
+        "admin_message": f"✅ Ссылка на обновление способа оплаты отправлена. Участница: {notices.person(None, telegram_id)}.",
     }
 
 
@@ -22463,8 +22368,8 @@ async def execute_confirmed_broadcast(payload):
 async def send_admin_action_confirmation(message, action_id, text):
     callbacks = admin_action_confirmation_keyboard(action_id)
     kb = inline_keyboard([[
-        InlineKeyboardButton(text="✅ Confirm", callback_data=callbacks["confirm"]),
-        InlineKeyboardButton(text="❌ Cancel", callback_data=callbacks["cancel"]),
+        InlineKeyboardButton(text="✅ Подтвердить", callback_data=callbacks["confirm"]),
+        InlineKeyboardButton(text="❌ Отменить", callback_data=callbacks["cancel"]),
     ]])
     await message.reply(text, reply_markup=kb)
 
@@ -22735,11 +22640,7 @@ async def perform_link_stripe_user(payload):
             "telegram_id": telegram_id,
             "reason": "stripe_identity_conflict",
             "admin_message": (
-                "❌ Stripe-связка не выполнена: найден конфликт identity.\n"
-                f"type: {conflict.conflict_type}\n"
-                f"stripe_id: {conflict.safe_stripe_id}\n"
-                f"requested_telegram_id: {conflict.requested_telegram_id or 'unknown'}\n"
-                "Проверьте /stripe_conflicts и владельца в Stripe Dashboard."
+                "❌ Подписка не привязана: данные принадлежат другой участнице. Проверьте владельца в Stripe."
             ),
         }
     except psycopg2_errors.UniqueViolation as e:
@@ -22760,7 +22661,7 @@ async def perform_link_stripe_user(payload):
                 "telegram_id": telegram_id,
                 "reason": "retry_required",
                 "admin_message": (
-                    "⚠️ Stripe-связка не выполнена: конкурентная запись identity не разобрана.\n"
+                    "⚠️ Не удалось подтвердить привязку: данные изменились во время проверки.\n"
                     "Повторите команду после проверки текущей связи пользователя."
                 ),
             }
@@ -22772,8 +22673,7 @@ async def perform_link_stripe_user(payload):
                     "reason": "already_linked",
                     "warnings": ["same_user_identity_race"],
                     "admin_message": (
-                        "✅ Stripe-связка уже установлена для этого пользователя конкурентной операцией.\n"
-                        "Новый conflict audit не создан."
+                        "✅ Подписка уже привязана к этому профилю. Повторять действие не нужно."
                     ),
                 }
             return {
@@ -22781,7 +22681,7 @@ async def perform_link_stripe_user(payload):
                 "telegram_id": telegram_id,
                 "reason": "retry_required",
                 "admin_message": (
-                    "⚠️ Stripe-связка не выполнена из-за конкурентной записи same-user identity.\n"
+                    "⚠️ Подписка не привязана: профиль участницы уже обновляется.\n"
                     "Повторите команду после повторной проверки текущей связи пользователя."
                 ),
             }
@@ -22795,10 +22695,7 @@ async def perform_link_stripe_user(payload):
             "telegram_id": telegram_id,
             "reason": "stripe_identity_conflict",
             "admin_message": (
-                "❌ Stripe-связка не выполнена: найден конфликт identity.\n"
-                f"type: {conflict.conflict_type}\n"
-                f"stripe_id: {conflict.safe_stripe_id}\n"
-                "Проверьте /stripe_conflicts и владельца в Stripe Dashboard."
+                "❌ Подписка не привязана: данные принадлежат другой участнице. Проверьте владельца в Stripe."
             ),
         }
     finally:
@@ -22840,7 +22737,7 @@ async def perform_link_stripe_user(payload):
                 str(e),
                 exc_info=True,
             )
-            await notify_admins(f"Не удалось проверить членство после /link_stripe_user для telegram_id={telegram_id}; ссылка не отправлена вслепую.")
+            await notify_admins(f"⚠️ После привязки подписки не удалось проверить участие в группе. Приглашение не отправлено. Проверьте профиль: {notices.person(None, telegram_id)}.")
         if not is_member:
             invite_link = await generate_invite_link()
             if invite_link:
@@ -22854,10 +22751,10 @@ async def perform_link_stripe_user(payload):
                     warnings.append("notification_failed")
                     logging.error("MANUAL_LINK_STRIPE_INVITE_NOTIFY_FAILED: telegram_id=%s, error=%s", telegram_id, str(e), exc_info=True)
                     error_ref = safe_admin_error_reference("manual_link_stripe_invite_notify", e)
-                    await notify_admins(f"Не удалось отправить invite после /link_stripe_user для telegram_id={telegram_id}. ref: {error_ref}")
+                    await notify_admins(f"⚠️ Приглашение не доставлено после привязки подписки. Проверьте чат с ботом: {notices.person(None, telegram_id)}.")
             else:
                 warnings.append("invite_failed")
-                await notify_admins(f"Не удалось создать invite link после /link_stripe_user для telegram_id={telegram_id}.")
+                await notify_admins(f"⚠️ Не удалось создать приглашение после привязки подписки. Проверьте права бота. Участница: {notices.person(None, telegram_id)}.")
     return {
         "status": admin_action_status(warnings),
         "telegram_id": telegram_id,
@@ -22984,7 +22881,8 @@ async def execute_confirmed_gift_reissue(payload):
             raise ValueError("gift_not_reissuable")
         record_gift_event(cur, updated, "gift_reissued", payload.get("admin_id"), source="admin_action")
         enqueue_gift_certificate_delivery(cur, updated, updated["purchaser_telegram_id"], GIFT_CERTIFICATE_BUYER)
-        enqueue_gift_admin_delivery(cur, public_reference, "gift_admin_problem", gift_admin_text("🎁 Gift certificate reissued", updated))
+        enqueue_gift_admin_delivery(cur, public_reference, "gift_admin_problem", gift_admin_text("reissued", updated),
+                                    occurrence=f"reissue:{updated['token_version']}")
         conn.commit()
     finally:
         cur.close()
@@ -23021,17 +22919,11 @@ async def execute_confirmed_revoke_access(payload):
         }
     return {
         **result,
-        "admin_message": (
-            "✅ Доступ отозван\n\n"
-            f"telegram_id: {telegram_id}\n"
-            f"old_expiry: {result.get('old_expiry') or 'нет'}\n"
-            f"new_expiry: {result.get('new_expiry')}\n"
-            f"stripe_customer_id: {safe_log_id(result.get('customer_id')) or 'нет'}\n"
-            f"stripe_subscription_id: {safe_log_id(result.get('subscription_id')) or 'нет'}\n"
-            f"cancelled_deliveries: {result.get('cancelled_deliveries')}\n"
-            "group_removal: queued\n"
-            "Stripe subscription: not modified"
-        ),
+        "admin_message": notices.notice("✅ Доступ отозван", [
+            ("Участница", notices.person(None, telegram_id)),
+            ("Прежний срок доступа", notices.date(result.get("old_expiry"))),
+            ("Доступ прекращён", notices.date(result.get("new_expiry"), time=True)),
+        ], "Исключение из клуба поставлено в очередь. Подписка в Stripe не менялась. Проверьте автопродление."),
     }
 
 
@@ -23070,7 +22962,7 @@ async def admin_action_confirm_callback(callback: types.CallbackQuery):
             str(e),
             exc_info=True,
         )
-        await callback.answer("Ошибка выполнения. Запрос помечен failed.", show_alert=True)
+        await callback.answer("Ошибка выполнения. Проверьте результат перед повтором.", show_alert=True)
         return
     result_status = result.get("status") if isinstance(result, dict) else None
     if result_status == "failed":
@@ -23085,8 +22977,8 @@ async def admin_action_confirm_callback(callback: types.CallbackQuery):
         if isinstance(result, dict) and result.get("admin_message"):
             await callback.message.answer(result["admin_message"])
         else:
-            await callback.message.answer(f"❌ Действие не выполнено: {result}")
-        await callback.answer("Запрос помечен failed.", show_alert=True)
+            await callback.message.answer(notices.action_result(claim["action_type"], result))
+        await callback.answer("Действие не выполнено.", show_alert=True)
         return
     complete_conn = get_db_conn()
     complete_cur = complete_conn.cursor()
@@ -23098,10 +22990,8 @@ async def admin_action_confirm_callback(callback: types.CallbackQuery):
         complete_conn.close()
     if isinstance(result, dict) and result.get("admin_message"):
         await callback.message.answer(result["admin_message"])
-    elif result_status == "completed_with_warning":
-        await callback.message.answer(f"✅ Действие выполнено с предупреждениями: {result}")
     else:
-        await callback.message.answer(f"✅ Действие выполнено: {result}")
+        await callback.message.answer(notices.action_result(claim["action_type"], result))
     await callback.answer()
 
 
@@ -23241,8 +23131,8 @@ async def revoke_invite_links_command(message: types.Message):
         conn.close()
     callbacks = admin_action_confirmation_keyboard(action_id)
     kb = inline_keyboard([[
-        InlineKeyboardButton(text="✅ Confirm", callback_data=callbacks["confirm"]),
-        InlineKeyboardButton(text="❌ Cancel", callback_data=callbacks["cancel"]),
+        InlineKeyboardButton(text="✅ Подтвердить", callback_data=callbacks["confirm"]),
+        InlineKeyboardButton(text="❌ Отменить", callback_data=callbacks["cancel"]),
     ]])
     await message.reply(
         "Подтвердите отзыв активных ссылок, созданных ботом.\n\n"
@@ -23545,13 +23435,20 @@ async def run_scheduled_with_lock(job_name, schedule_slot, func, lease_minutes=3
         conn = get_db_conn()
         cur = conn.cursor()
         try:
-            fail_scheduled_job(
+            failure = fail_scheduled_job(
                 cur,
                 job_key,
                 e,
                 owner_id=claim["owner_id"],
                 claim_generation=claim["claim_generation"],
             )
+            if failure == "failed":
+                enqueue_admin_payment_notification_savepoint(
+                    cur, lambda: enqueue_stripe_admin_message(
+                        cur, "job:" + safe_delivery_hash(job_key), "automation_failed",
+                        notices.job_failure(job_name, datetime.utcnow()), category="automation_failed",
+                    ), purpose="automation_failed",
+                )
             conn.commit()
         finally:
             cur.close()
@@ -24397,11 +24294,17 @@ async def process_pending_message_deliveries(limit=25):
                     ),
                 )
             elif delivery_type == "stripe_admin_message":
-                if int(telegram_id) not in ADMIN_IDS:
+                if int(telegram_id) <= 0 or int(telegram_id) not in ADMIN_IDS:
                     raise ValueError("invalid_stripe_admin_message_recipient")
                 text = payload.get("text")
                 if not text:
                     raise ValueError("invalid_stripe_admin_message_payload")
+                member_id = payload.get("confirm_member_id")
+                # A queued notice is not evidence that the member actually left.
+                if member_id and not await absence_confirmed_for_notice(member_id):
+                    text = payload.get("confirmation_warning") or notices.html(
+                        notices.removal(notices.person(None, member_id), None, "membership")
+                    )
                 sending_user_message = True
                 sent_message = await bot.send_message(
                     int(telegram_id),
@@ -24409,7 +24312,7 @@ async def process_pending_message_deliveries(limit=25):
                     parse_mode=payload.get("parse_mode"),
                 )
             elif delivery_type.startswith("gift_admin_"):
-                if not gift_admin_recipient_allowed(telegram_id):
+                if int(telegram_id) <= 0 or not gift_admin_recipient_allowed(telegram_id):
                     raise ValueError("invalid_gift_admin_message_recipient")
                 text = payload.get("text")
                 if not text:
@@ -24544,7 +24447,7 @@ async def process_pending_message_deliveries(limit=25):
                 }
             else:
                 decision = classify_delivery_error(e, attempt_count=attempt_count, sending_user_message=sending_user_message)
-                if delivery_type == "stripe_admin_message" and decision.get("blocked"):
+                if (delivery_type == "stripe_admin_message" or delivery_type.startswith("gift_admin_")) and decision.get("blocked"):
                     decision = {
                         **decision,
                         "blocked": False,
@@ -24605,11 +24508,8 @@ async def process_pending_message_deliveries(limit=25):
                 await notify_terminal_free_lesson_delivery_error(delivery_key, delivery_type, attempt_count, e, decision)
             elif decision.get("permanently_failed") and not decision.get("blocked") and delivery_type in ("stripe_rejoin_invite", "stripe_rejoin_check"):
                 await notify_admins(
-                    "Stripe rejoin delivery failed before user message.\n\n"
-                    f"delivery_type: {delivery_type}\n"
-                    f"delivery_hash: {safe_delivery_hash(delivery_key)}\n"
-                    f"stage: {'user_message' if sending_user_message else 'group_permission'}\n"
-                    f"error: {type(e).__name__}",
+                    f"⚠️ Не удалось вернуть участницу в клуб\n\nУчастница: {notices.person(None, telegram_id)}\n\n"
+                    "Проверьте права бота, статус в группе и доставку приглашения.",
                     alert_key=f"stripe_rejoin_group_error:{safe_delivery_hash(delivery_key)}",
                     severity="CRITICAL",
                 )

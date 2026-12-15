@@ -198,7 +198,7 @@ def format_buyer_name(payment):
     ).strip()
     if full_name:
         return full_name
-    return f"telegram_id: {payment.get('telegram_id')}"
+    return format_gift_actor(payment)
 
 
 def format_gift_actor(payment):
@@ -206,7 +206,7 @@ def format_gift_actor(payment):
     if username:
         return f"@{username.lstrip('@')}"
     telegram_id = str(payment.get("telegram_id") or "")
-    return f"id_***{telegram_id[-4:]}" if telegram_id else "неизвестно"
+    return f"профиль Telegram •••{telegram_id[-4:]}" if telegram_id else "имя не указано"
 
 
 def sanitize_csv_cell(value):
@@ -253,12 +253,13 @@ def build_weekly_report_text(
     visible_buyers = buyers[:10]
     buyer_lines = []
     for payment in visible_buyers:
-        paid_at = _as_moscow(payment.get("paid_at")).strftime("%d.%m, %H:%M")
+        paid_at = _as_moscow(payment["paid_at"]).strftime("%d.%m, %H:%M МСК, ") if payment.get("paid_at") else ""
+        kind = payment.get("payment_kind")
         buyer_lines.append(
             "• "
-            f"{paid_at}, {format_buyer_name(payment)} — "
+            f"{paid_at}{format_buyer_name(payment)} — "
             f"{TARIFF_LABELS.get(payment.get('tariff_code'), TARIFF_LABELS['unknown'])} — "
-            f"{PAYMENT_KIND_LABELS.get(payment.get('payment_kind'), 'неизвестно')} — "
+            f"{'пробная неделя' if kind == 'trial' else PAYMENT_KIND_LABELS.get(kind, 'неизвестно')} — "
             f"{format_minor_amount(payment.get('amount_paid'), payment.get('currency'))}"
         )
     if not buyer_lines:
@@ -276,9 +277,9 @@ def build_weekly_report_text(
     }
     gift_lines = []
     for gift in gifts[:10]:
-        paid_at = _as_moscow(gift.get("paid_at")).strftime("%d.%m, %H:%M")
+        paid_at = _as_moscow(gift["paid_at"]).strftime("%d.%m, %H:%M МСК — ") if gift.get("paid_at") else ""
         gift_lines.extend([
-            f"• {paid_at} — {TARIFF_LABELS.get(gift.get('tariff_code'), TARIFF_LABELS['unknown'])} — "
+            f"• {paid_at}{TARIFF_LABELS.get(gift.get('tariff_code'), TARIFF_LABELS['unknown'])} — "
             f"{format_minor_amount(gift.get('amount_total'), gift.get('currency'))}",
             f"  Оплатил: {format_gift_actor(gift)}",
             "  Получатель: " + (
@@ -343,10 +344,10 @@ def build_weekly_report_text(
         "⚠️ Подписки",
         f"Отключили автопродление: {metrics.get('auto_renew_disabled', 0)}",
         f"Доступ закрыт: {metrics.get('access_closed', 0)}",
-        f"В grace period сейчас: {metrics.get('grace_period_now', 0)}",
+        f"В льготном периоде сейчас: {metrics.get('grace_period_now', 0)}",
         f"Ошибки платежей сейчас: {metrics.get('payment_failed_now', 0)}",
-        f"Непривязанные Stripe-события: {metrics.get('unlinked_stripe_events', 0)}",
-        f"paid=True с истекшим доступом: {metrics.get('expired_paid_now', 0)}",
+        f"Операции Stripe без привязки к профилю: {metrics.get('unlinked_stripe_events', 0)}",
+        f"Числятся оплаченными после окончания срока: {metrics.get('expired_paid_now', 0)}",
     ])
 
     text = "\n".join(lines)

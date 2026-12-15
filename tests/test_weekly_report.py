@@ -185,9 +185,12 @@ class WeeklyReportTest(unittest.TestCase):
             {"revenue_by_currency": {"EUR": 55000}, "tariff_counts": {"sub_1": 11}},
             buyers=buyers,
         )
-        self.assertIn("telegram_id: 1000", text)
+        self.assertIn("профиль Telegram •••1000", text)
+        self.assertIn("В льготном периоде сейчас", text)
+        self.assertNotIn("telegram_id:", text)
+        self.assertNotIn("paid=True", text)
         self.assertIn("Ещё покупок: 1", text)
-        self.assertEqual(format_buyer_name({"telegram_id": 42}), "telegram_id: 42")
+        self.assertEqual(format_buyer_name({"telegram_id": 42}), "профиль Telegram •••42")
 
     def test_zero_report_values_and_history_notice(self):
         text = build_weekly_report_text(

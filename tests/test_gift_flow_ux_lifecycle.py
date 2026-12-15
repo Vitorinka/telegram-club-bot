@@ -162,16 +162,16 @@ class GiftFlowUxLifecycleTests(unittest.IsolatedAsyncioTestCase):
         mark_sent.assert_called_once_with(777)
 
     def test_admin_gift_copy_uses_only_safe_refs(self):
-        text = main.gift_admin_text("🎁 Gift redeemed", {
+        text = main.gift_admin_text("redeemed", {
             "public_reference": "GIFT-ABCD1234ABCD1234",
             "purchaser_telegram_id": 123456789,
             "recipient_telegram_id": 987654321,
             "tariff_code": "gift_1m",
             "status": "redeemed",
         })
-        self.assertIn("Gift ref: id_***CD1234", text)
-        self.assertIn("Purchaser: id_***456789", text)
-        self.assertIn("Recipient: id_***654321", text)
+        self.assertIn("Подарочный сертификат активирован", text)
+        self.assertIn("От кого: профиль Telegram •••6789", text)
+        self.assertIn("Для кого: профиль Telegram •••4321", text)
         self.assertNotIn("GIFT-ABCD1234ABCD1234", text)
         self.assertNotIn("123456789", text)
         self.assertNotIn("987654321", text)
