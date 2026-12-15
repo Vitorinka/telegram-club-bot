@@ -8554,8 +8554,8 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(text.startswith("🎁 <b>Ваш новогодний подарок уже здесь!</b>\n\n"))
             self.assertIn("<b>скидку 15% на абонемент в клуб 🤍</b>", text)
             self.assertNotIn("Вы экономите", text)
-            self.assertIn("✨ <b>6 месяцев вместе</b>\n<s>240 €</s> → <b>204 €</b>\n<b>Всего 34 € в месяц</b>", text)
-            self.assertIn("✨ <b>12 месяцев вместе</b>\n<s>410 €</s> → <b>348,50 €</b>\n<b>Всего ≈ 29,04 € в месяц</b>", text)
+            self.assertIn("✨ <b>6 месяцев вместе</b>\n<s>240 €</s> → <b>204 €</b>\n<b>≈ 1,13 € в день</b>", text)
+            self.assertIn("✨ <b>12 месяцев вместе</b>\n<s>410 €</s> → <b>348,50 €</b>\n<b>≈ 0,95 € в день</b>", text)
             self.assertIn("<i>Абонемент оплачивается целиком за выбранный период.</i>", text)
             self.assertTrue(text.endswith(
                 "С любовью,\nНаталия 🤍\n\n<i>Предложение действует до 23:59 22 декабря 2026 года "
@@ -8566,6 +8566,7 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([[(b.text, b.callback_data) for b in row] for row in rows], [
                 [("🤍 6 месяцев — 204 €", f"nm:{nonce}:sub_6")],
                 [("🤍 12 месяцев — 348,50 €", f"nm:{nonce}:sub_12")],
+                [("🎁 Подарить со скидкой 15%", f"nm:{nonce}:gift")],
             ])
         with patch.dict(os.environ, NEWME27_ENABLED="false"), patch.object(self.main, "newme_campaign") as factory:
             await handler.callback(message, state)

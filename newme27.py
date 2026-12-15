@@ -56,13 +56,99 @@ def enabled(at=None):
     return os.getenv("NEWME27_ENABLED", "").lower() == "true" and at < END
 
 
-def monthly_price(total_minor, code):
-    months = int(code[4:])
-    cents, remainder = divmod(total_minor, months)
-    # Round half a cent up, without converting money to floating point.
-    if remainder * 2 >= months:
+def daily_price(total_minor, code):
+    days = DAYS[code]
+    cents, remainder = divmod(total_minor, days)
+    if remainder * 2 >= days:
         cents += 1
     return ("≈ " if remainder else "") + format_eur(cents)
+
+
+GIFT_CODES = {"gift_6m": "sub_6", "gift_12m": "sub_12"}
+
+
+def gift_quote(price, tariff):
+    original = val(price, "unit_amount")
+    product = identifier(val(price, "product"))
+    require(tariff in GIFT_CODES and val(price, "active") is True
+            and val(price, "type") == "one_time" and val(price, "currency") == "eur"
+            and isinstance(original, int) and original > 0 and product
+            and not val(price, "transform_quantity") and val(price, "id"), "price")
+    return dict(base=val(price, "id"), product=product, original=original,
+                total=(original * 85 + 50) // 100, tariff=tariff)
+
+
+def gift_proof(quote, tariff, price, metadata, total):
+    return (tariff in GIFT_CODES and quote["tariff"] == tariff
+            and val(metadata, "base_price") == quote["base"]
+            and identifier(val(price, "product")) == quote["product"]
+            and val(price, "currency") == "eur"
+            and total == quote["total"] == (quote["original"] * 85 + 50) // 100)
+
+
+def gift_checkout_options(created, gift_id):
+    if created.tzinfo:
+        created = created.astimezone(timezone.utc).replace(tzinfo=None)
+    require(enabled(), "ended")
+    expires = created + timedelta(hours=1)
+    if END - created > timedelta(minutes=31):
+        return {"expires_at": seconds(min(expires, END))}
+    # Stripe requires a 30-minute session. A late authorization must not turn into a sale.
+    return {"expires_at": seconds(expires), "payment_intent_data": {
+        "capture_method": "manual", "metadata": {"newme27_gift": str(gift_id)},
+    }}
+
+
+def settle_gift_hold(api, gift_id, intent_id, total):
+    intent = api.PaymentIntent.retrieve(intent_id)
+    require(identifier(intent) == intent_id and val(intent, "capture_method") == "manual"
+            and val(intent, "metadata", "newme27_gift") == str(gift_id)
+            and val(intent, "amount") == total and val(intent, "currency") == "eur")
+    if val(intent, "status") == "requires_capture":
+        require(val(intent, "amount_capturable") == total)
+        if not enabled():
+            intent = api.PaymentIntent.cancel(intent_id, idempotency_key="gift:void:" + str(gift_id))
+            require(val(intent, "status") == "canceled")
+        else:
+            intent = api.PaymentIntent.capture(intent_id, idempotency_key="gift:capture:" + str(gift_id))
+    require(identifier(intent) == intent_id and val(intent, "status") in ("succeeded", "canceled"))
+    if val(intent, "status") == "canceled":
+        return False
+    require(val(intent, "amount_received") == total)
+    return True
+
+
+def reserved_gift(cur, uid):
+    cur.execute("""SELECT g.id FROM gift_access_grants g
+                   JOIN gift_access_events e ON e.gift_id=g.id
+                   WHERE g.purchaser_telegram_id=%s AND e.event_type='newme27_reserved'
+                   AND (g.status <> 'cancelled' OR g.paid_at IS NOT NULL)
+                   LIMIT 1""", (uid,))
+    row = cur.fetchone()
+    return str(row[0]) if row else None
+
+
+def reserve_gift(cur, uid, row, result, quote):
+    # Caller holds the same checkout lock as Campaign.reserve.
+    cur.execute("SELECT notes FROM gift_access_events WHERE gift_id=%s AND event_type='newme27_reserved'",
+                (row["id"],))
+    previous = cur.fetchone()
+    if previous:
+        require(quote and json.loads(previous[0]) == quote, "reserved")
+    elif quote:
+        require(not result, "ordinary")
+    if not quote:
+        return
+    require(enabled(), "ended")
+    require(reserved_gift(cur, uid) in (None, str(row["id"])), "reserved")
+    cur.execute("SELECT 1 FROM newme27_orders WHERE telegram_id=%s AND state NOT IN ('expired','cancelled')",
+                (uid,))
+    require(not cur.fetchone(), "reserved")
+    if not previous:
+        cur.execute("""INSERT INTO gift_access_events
+                    (gift_id, public_reference, telegram_id, event_type, source, notes)
+                    VALUES (%s,%s,%s,'newme27_reserved','gift_fsm',%s)""",
+                    (row["id"], row["public_reference"], uid, json.dumps(quote)))
 
 
 def matches(code):
@@ -338,6 +424,7 @@ class Campaign:
         """Bind the confirmation to one open, unbound ordinary Checkout, never its URL."""
         with self.transaction() as cur:
             lock_user(cur, uid)
+            require(not reserved_gift(cur, uid), "reserved")
             cur.execute(
                 """SELECT id, stripe_session_id, tariff_code, mode, status,
                           stripe_subscription_id, completed_at,
@@ -397,6 +484,7 @@ class Campaign:
         uid = q["uid"]
         with self.transaction() as cur:
             lock_user(cur, uid)
+            require(not reserved_gift(cur, uid), "reserved")
             cur.execute(
                 "SELECT * FROM newme27_orders WHERE telegram_id=%s AND state NOT IN ('expired','cancelled') FOR UPDATE",
                 (uid,),

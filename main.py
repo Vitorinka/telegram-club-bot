@@ -2564,10 +2564,12 @@ def build_gift_preview_text(data):
     sender_name = data.get("sender_name") or "не указано"
     gift_message = data.get("gift_message") or "без личного сообщения"
     tariff_code = data.get("tariff_code")
+    quote = data.get("gift_quote")
+    offer = f"К оплате со скидкой 15%: {newme27.format_eur(quote['total'])}\n" if quote else ""
     return (
         "🎁 Проверьте подарочный сертификат\n\n"
         f"Срок доступа: {gift_tariff_label(tariff_code)}\n"
-        f"Подпись на сертификате: {gift_safe_user_text(certificate_name)}\n"
+        f"{offer}Подпись на сертификате: {gift_safe_user_text(certificate_name)}\n"
         f"Получатель: {gift_safe_user_text(recipient_name)}\n"
         f"От кого: {gift_safe_user_text(sender_name)}\n"
         f"Сообщение: {gift_safe_user_text(gift_message)}\n\n"
@@ -2623,6 +2625,8 @@ def find_or_create_gift_checkout_draft(
           AND status = 'checkout_open'
           AND checkout_expires_at IS NOT NULL
           AND checkout_expires_at <= NOW()
+          AND NOT EXISTS (SELECT 1 FROM gift_access_events e
+                          WHERE e.gift_id = gift_access_grants.id AND e.event_type = 'newme27_reserved')
     """, (int(purchaser_telegram_id), tariff_code))
     cur.execute("""
         SELECT *
@@ -2833,7 +2837,7 @@ async def safely_cancel_gift_checkout(public_reference, actor_id=None, source="g
         update_conn.close()
 
 
-def gift_payment_metadata_valid(metadata, gift_row, session):
+def gift_payment_metadata_valid(metadata, gift_row, session, *, allow_hold=False):
     return (
         stripe_value(metadata, "payment_kind") == GIFT_PAYMENT_KIND
         and stripe_value(metadata, "gift_id") == str(gift_row["id"])
@@ -2841,13 +2845,14 @@ def gift_payment_metadata_valid(metadata, gift_row, session):
         and stripe_value(metadata, "tariff_code") == gift_row["tariff_code"]
         and stripe_value(metadata, "duration_days") == str(gift_row["duration_days"])
         and (stripe_value(session, "mode") == "payment")
-        and (stripe_value(session, "payment_status") == "paid")
+        and (stripe_value(session, "payment_status") == "paid"
+             or (allow_hold and stripe_value(session, "payment_status") == "unpaid"))
     )
 
 
-def validate_gift_payment_proof(session, line_item, price, gift_row):
+def validate_gift_payment_proof(session, line_item, price, gift_row, quote=None, *, allow_hold=False):
     metadata = stripe_value(session, "metadata") or {}
-    if not gift_payment_metadata_valid(metadata, gift_row, session):
+    if not gift_payment_metadata_valid(metadata, gift_row, session, allow_hold=allow_hold):
         return False
     if stripe_value(session, "id") != gift_row.get("stripe_session_id"):
         return False
@@ -2856,7 +2861,11 @@ def validate_gift_payment_proof(session, line_item, price, gift_row):
     if int(stripe_value(line_item, "quantity") or 0) != 1:
         return False
     expected_price_id = gift_price_id(gift_row["tariff_code"])
-    if stripe_value(price, "id") != expected_price_id:
+    if stripe_value(metadata, "campaign") == "newme27":
+        if not quote or not newme27.gift_proof(quote, gift_row["tariff_code"], price, metadata,
+                                              stripe_value(session, "amount_total")):
+            return False
+    elif stripe_value(price, "id") != expected_price_id:
         return False
     if stripe_value(price, "type") != "one_time":
         return False
@@ -3747,9 +3756,56 @@ def gift_admin_text(title, row, extra=None):
     return text
 
 
+def reserved_gift_quote(cur, gift_id):
+    cur.execute("SELECT notes FROM gift_access_events WHERE gift_id=%s AND event_type='newme27_reserved'",
+                (gift_id,))
+    saved = cur.fetchone()
+    return json.loads(saved[0]) if saved else None
+
+
+def settle_newme_gift_checkout(session, line_item, price):
+    gift_id = stripe_value(session, "metadata", "gift_id")
+    sid = stripe_value(session, "id")
+    intent = get_stripe_object_id(stripe_value(session, "payment_intent"))
+    newme27.require(gift_id and sid and intent and stripe_value(session, "status") == "complete")
+    conn = get_db_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM gift_access_grants WHERE id=%s AND stripe_session_id=%s", (gift_id, sid))
+            row = gift_row_dict(cur, cur.fetchone())
+            quote = reserved_gift_quote(cur, gift_id)
+            newme27.require(row and quote and validate_gift_payment_proof(
+                session, line_item, price, row, quote, allow_hold=True))
+    finally:
+        conn.close()
+    if row["status"] == "cancelled" and row["last_error"] == "newme27_hold_voided":
+        return None
+    if row["status"] in ("paid_unclaimed", "reserved", "redeemed"):
+        return session, line_item, price
+    newme27.require(row["status"] in ("checkout_open", "payment_pending"))
+    if not newme27.settle_gift_hold(stripe, gift_id, intent, quote["total"]):
+        conn = get_db_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("""UPDATE gift_access_grants
+                               SET status='cancelled', cancelled_at=NOW(), updated_at=NOW(),
+                                   last_error='newme27_hold_voided'
+                               WHERE id=%s AND stripe_session_id=%s AND paid_at IS NULL
+                                 AND status IN ('checkout_open','payment_pending')""", (gift_id, sid))
+            conn.commit()
+        finally:
+            conn.close()
+        return None
+    proof = fetch_gift_checkout_payment_proof(sid)
+    newme27.require(stripe_value(proof[0], "payment_status") == "paid"
+                    and get_stripe_object_id(stripe_value(proof[0], "payment_intent")) == intent)
+    return proof
+
+
 def mark_gift_paid_and_enqueue(cur, event_id, event_type, session, line_item, price, gift_row):
     metadata = stripe_value(session, "metadata") or {}
-    if not validate_gift_payment_proof(session, line_item, price, gift_row):
+    quote = reserved_gift_quote(cur, gift_row["id"]) if stripe_value(metadata, "campaign") == "newme27" else None
+    if not validate_gift_payment_proof(session, line_item, price, gift_row, quote):
         raise ValueError("gift_checkout_payment_proof_mismatch")
     amount_total = stripe_value(session, "amount_total")
     currency = stripe_value(session, "currency")
@@ -11442,6 +11498,7 @@ async def newme_code(message: types.Message, state: FSMContext):
                 reply_markup=inline_keyboard([
                     [InlineKeyboardButton(text="Применить скидку 15%", callback_data=f"nm:{nonce}:apply")],
                     [InlineKeyboardButton(text="Оставить прежнюю оплату", callback_data=f"nm:{nonce}:keep")],
+                    [InlineKeyboardButton(text="🎁 Подарить со скидкой 15%", callback_data=f"nm:{nonce}:gift")],
                 ]),
             )
             return
@@ -11468,10 +11525,11 @@ async def show_newme_tariffs(message, state, campaign, uid, replace=None):
         sections.append(
             f"✨ <b>{term} вместе</b>\n"
             f"<s>{newme27.format_eur(original)}</s> → <b>{price}</b>\n"
-            f"<b>Всего {newme27.monthly_price(total, code)} в месяц</b>"
+            f"<b>{newme27.daily_price(total, code)} в день</b>"
         )
         labels[code] = f"🤍 {term} — {price}"
     sections.append(
+        "Можно выбрать абонемент для себя или подарить его близкому человеку 🤍\n\n"
         "<i>Абонемент оплачивается целиком за выбранный период.</i>\n\n"
         "Буду рада провести этот год вместе с вами!\n\n"
         "С любовью,\nНаталия 🤍\n\n"
@@ -11485,7 +11543,7 @@ async def show_newme_tariffs(message, state, campaign, uid, replace=None):
     await message.answer("\n\n".join(sections), parse_mode="HTML", reply_markup=inline_keyboard([
         [InlineKeyboardButton(text=label, callback_data=f"nm:{nonce}:{code}")]
         for code, label in labels.items()
-    ]))
+    ] + [[InlineKeyboardButton(text="🎁 Подарить со скидкой 15%", callback_data=f"nm:{nonce}:gift")]]))
 
 
 def newme_payment_keyboard(key, url):
@@ -11520,6 +11578,10 @@ async def newme_select(callback: types.CallbackQuery, state: FSMContext):
     campaign = newme_campaign()
     try:
         replace = data.get("replace")
+        if action == "gift":
+            await state.clear()
+            await show_newme_gifts(callback.message, state, uid)
+            return
         if data.get("offer"):
             newme27.require(action in ("apply", "keep"), "changed")
             offer = await state.storage.consume_data_value_once(state.key, "offer", "nonce", parts[1])
@@ -12121,12 +12183,37 @@ async def gift_access_button_handler(message: types.Message, state: FSMContext):
     )
 
 
+async def show_newme_gifts(message, state, uid):
+    quotes, rows = {}, []
+    for tariff, code in newme27.GIFT_CODES.items():
+        price = await asyncio.to_thread(stripe.Price.retrieve, gift_price_id(tariff))
+        q = quotes[tariff] = newme27.gift_quote(price, tariff)
+        label = f"🎁 {newme27.LABEL[code]} — {newme27.format_eur(q['total'])} ({newme27.daily_price(q['total'], code)} в день)"
+        rows.append([InlineKeyboardButton(text=label, callback_data=f"gift_tariff:promo:{tariff}")])
+    newme27.require(newme27.enabled(), "ended")
+    rows.append([InlineKeyboardButton(text="Отмена", callback_data="gift_cancel_flow")])
+    await state.set_data({"gift_quotes": quotes, "uid": uid})
+    await state.set_state(GiftPurchaseStates.tariff)
+    await message.answer("🎁 На какой срок подарить доступ? Скидка 15% уже учтена. "
+                         "Оплата разовая, без автопродления.", reply_markup=inline_keyboard(rows))
+
+
 @router.callback_query(F.data.startswith("gift_tariff:"), StateFilter(GiftPurchaseStates.tariff))
 async def gift_tariff_selected(callback: types.CallbackQuery, state: FSMContext):
-    tariff_code = callback.data.split(":", 1)[1]
+    data = await state.get_data()
+    if callback.data.startswith("gift_tariff:promo:") != bool(data.get("gift_quotes")):
+        await callback.answer("Выберите срок в последнем сообщении.", show_alert=True)
+        return
+    tariff_code = callback.data.rsplit(":", 1)[1]
     if tariff_code not in GIFT_TARIFFS:
         await callback.answer("Неизвестный тариф.", show_alert=True)
         return
+    if data.get("gift_quotes"):
+        if (data["uid"] != callback.from_user.id or tariff_code not in data["gift_quotes"]
+                or not newme27.enabled()):
+            await callback.answer("Предложение недоступно.", show_alert=True)
+            return
+        await state.update_data(gift_quote=data["gift_quotes"][tariff_code])
     await state.update_data(tariff_code=tariff_code)
     await state.set_state(GiftPurchaseStates.certificate_name)
     await callback.message.answer(
@@ -12212,6 +12299,13 @@ async def gift_message_received(message: types.Message, state: FSMContext):
 
 @router.callback_query(F.data == "gift_edit", StateFilter(GiftPurchaseStates.preview))
 async def gift_edit_callback(callback: types.CallbackQuery, state: FSMContext):
+    if (await state.get_data()).get("gift_quotes"):
+        await callback.answer()
+        try:
+            await show_newme_gifts(callback.message, state, callback.from_user.id)
+        except Exception as exc:
+            await newme_error(callback.message, exc)
+        return
     await state.set_state(GiftPurchaseStates.tariff)
     await callback.message.answer("Хорошо, начнём заново. Выберите срок подарка:", reply_markup=gift_tariffs_keyboard())
     await callback.answer()
@@ -12235,10 +12329,20 @@ async def gift_pay_callback(callback: types.CallbackQuery, state: FSMContext):
         await state.clear()
         return
 
+    quote = data.get("gift_quote")
+    if data.get("gift_quotes") or quote:
+        if not newme27.enabled():
+            await newme_error(callback.message, newme27.Unsafe("ended"))
+            return
+        if (not quote or data.get("uid") != callback.from_user.id or quote["tariff"] != tariff_code
+                or quote["base"] != price_id):
+            await newme_error(callback.message, newme27.Unsafe("changed"))
+            return
     gift_row = None
     reused_checkout_url = None
     gift_unavailable = False
     draft_failed = False
+    promo_error = None
     conflict_result = None
     conn = get_db_conn()
     cur = conn.cursor()
@@ -12248,6 +12352,7 @@ async def gift_pay_callback(callback: types.CallbackQuery, state: FSMContext):
             conn.commit()
             gift_unavailable = True
         else:
+            newme27.lock_user(cur, callback.from_user.id)
             gift_row, draft_result = find_or_create_gift_checkout_draft(
                 cur,
                 callback.from_user.id,
@@ -12257,13 +12362,20 @@ async def gift_pay_callback(callback: types.CallbackQuery, state: FSMContext):
                 data.get("gift_message") or "",
                 data.get("certificate_name"),
             )
+            if quote or draft_result:
+                newme27.reserve_gift(cur, callback.from_user.id, gift_row, draft_result, quote)
             conn.commit()
-            if draft_result in ("active_checkout_conflict", "payment_pending_conflict"):
+            if quote and gift_row["status"] == "payment_pending":
+                conflict_result = "payment_pending_conflict"
+            elif draft_result in ("active_checkout_conflict", "payment_pending_conflict"):
                 conflict_result = draft_result
             elif draft_result == "checkout_reused" and gift_row.get("checkout_url") and (
                 not gift_row.get("checkout_expires_at") or gift_row["checkout_expires_at"] > datetime.utcnow()
             ):
                 reused_checkout_url = gift_row["checkout_url"]
+    except newme27.Unsafe as exc:
+        conn.rollback()
+        promo_error = exc
     except Exception as e:
         conn.rollback()
         logging.error(
@@ -12277,6 +12389,9 @@ async def gift_pay_callback(callback: types.CallbackQuery, state: FSMContext):
         cur.close()
         conn.close()
 
+    if promo_error:
+        await newme_error(callback.message, promo_error)
+        return
     if gift_unavailable:
         await callback.message.answer(gift_access_unavailable_text(), reply_markup=get_main_keyboard(callback.from_user.id))
         await state.clear()
@@ -12310,17 +12425,32 @@ async def gift_pay_callback(callback: types.CallbackQuery, state: FSMContext):
         await state.clear()
         return
 
+    line = {"price": price_id, "quantity": 1}
+    options, extra = {}, {}
+    if quote:
+        line = {"quantity": 1, "price_data": {"product": quote["product"], "currency": "eur",
+                                             "unit_amount": quote["total"]}}
+        extra = {"campaign": "newme27", "base_price": price_id}
+        try:
+            options = newme27.gift_checkout_options(gift_row["created_at"], gift_row["id"])
+        except newme27.Unsafe as exc:
+            await newme_error(callback.message, exc)
+            return
+        if "payment_intent_data" in options:
+            extra["deadline_hold"] = "1"
     try:
         session = await asyncio.to_thread(
             stripe.checkout.Session.create,
             idempotency_key=f"gift:{gift_row['id']}",
             payment_method_types=["card"],
-            line_items=[{"price": price_id, "quantity": 1}],
+            line_items=[line],
+            **options,
             mode="payment",
             success_url="https://t.me/Natalia_SoulFit_bot",
             cancel_url="https://t.me/Natalia_SoulFit_bot",
             client_reference_id=str(callback.from_user.id),
             metadata={
+                **extra,
                 "payment_kind": GIFT_PAYMENT_KIND,
                 "gift_id": str(gift_row["id"]),
                 "purchaser_telegram_id": str(callback.from_user.id),
@@ -18015,6 +18145,13 @@ async def stripe_webhook(request):
                 session_id = stripe_value(session, "id")
                 try:
                     proof_session, line_item, price = await asyncio.to_thread(fetch_gift_checkout_payment_proof, session_id)
+                    if (stripe_value(proof_session, "metadata", "campaign") == "newme27"
+                            and stripe_value(proof_session, "metadata", "deadline_hold") == "1"):
+                        proof = await asyncio.to_thread(settle_newme_gift_checkout, proof_session, line_item, price)
+                        if proof is None:
+                            await mark_event_processed(event_id, claim_generation)
+                            return web.Response(status=200)
+                        proof_session, line_item, price = proof
                 except Exception as e:
                     await enqueue_admin_payment_problem_now(
                         event_id=event_id,

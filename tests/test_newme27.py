@@ -75,11 +75,42 @@ class PromoTests(unittest.TestCase):
         with patch.dict(os.environ, NEWME27_ENABLED="false"):
             self.assertFalse(promo.valid("NEWME27", NOW))
 
-    def test_monthly_price_rounds_half_up_only_for_display(self):
-        self.assertEqual(promo.monthly_price(20400, "sub_6"), "34 €")
-        self.assertEqual(promo.monthly_price(34850, "sub_12"), "≈ 29,04 €")
-        self.assertEqual(promo.monthly_price(12003, "sub_6"), "≈ 20,01 €")
-        self.assertEqual(promo.monthly_price(36000, "sub_12"), "30 €")
+    def test_daily_price_uses_access_days(self):
+        self.assertEqual(promo.daily_price(20400, "sub_6"), "≈ 1,13 €")
+        self.assertEqual(promo.daily_price(34850, "sub_12"), "≈ 0,95 €")
+        self.assertEqual(promo.daily_price(18090, "sub_6"), "≈ 1,01 €")
+        self.assertEqual(promo.daily_price(36500, "sub_12"), "1 €")
+
+    def test_gift_discount_and_proof(self):
+        for tariff, original, total in [("gift_6m", 24000, 20400), ("gift_12m", 41000, 34850)]:
+            base = dict(id="base", product="product", type="one_time", currency="eur",
+                        active=True, unit_amount=original)
+            quote = promo.gift_quote(base, tariff)
+            self.assertEqual(quote["total"], total)
+            metadata = dict(base_price="base")
+            self.assertTrue(promo.gift_proof(quote, tariff, base, metadata, total))
+            self.assertFalse(promo.gift_proof(quote, tariff, base, metadata, total-1))
+            self.assertFalse(promo.gift_proof(quote, tariff, base, {}, total))
+            self.assertFalse(promo.gift_proof(quote, tariff, dict(base, product="other"), metadata, total))
+            with self.assertRaises(promo.Unsafe):
+                promo.gift_quote(base, "gift_1m")
+            with self.assertRaises(promo.Unsafe):
+                promo.gift_quote(dict(base, type="recurring"), tariff)
+
+    @patch.object(promo, "enabled", return_value=True)
+    def test_gift_cannot_reuse_regular_link_or_double_spend(self, _enabled):
+        from unittest.mock import Mock
+        row = dict(id="gift", public_reference="ref")
+        for result, replies in [("checkout_reused", [None]), (False, [None, ("other",)]),
+                                (False, [None, None, (1,)])]:
+            cur = Mock()
+            cur.fetchone.side_effect = replies
+            with self.assertRaises(promo.Unsafe):
+                promo.reserve_gift(cur, 123, row, result, {"total": 20400})
+        cur = Mock()
+        cur.fetchone.side_effect = [None, None, None]
+        promo.reserve_gift(cur, 123, row, False, {"total": 20400})
+        self.assertIn("INSERT INTO gift_access_events", cur.execute.call_args.args[0])
 
     def test_new_and_returning(self):
         for code, days, amount in [("sub_6", 180, 20400), ("sub_12", 365, 34850)]:

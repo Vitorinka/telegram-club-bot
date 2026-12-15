@@ -379,7 +379,9 @@ class CampaignTests(unittest.TestCase):
         prompt = message.answer.await_args
         self.assertIn("Хотите применить промокод и получить скидку 15%?", prompt.args[0])
         rows = prompt.kwargs["reply_markup"].inline_keyboard
-        self.assertEqual([r[0].text for r in rows], ["Применить скидку 15%", "Оставить прежнюю оплату"])
+        self.assertEqual([r[0].text for r in rows], [
+            "Применить скидку 15%", "Оставить прежнюю оплату", "🎁 Подарить со скидкой 15%",
+        ])
         self.assertNotIn("cs_old", json.dumps(asyncio.run(state.get_data())))
 
         def tap(data, uid=123):
@@ -422,11 +424,138 @@ class CampaignTests(unittest.TestCase):
         message, tap, rows = self.switch_dialog("sub_1")
         tap(rows[0][0].callback_data)
         options = message.answer.await_args.kwargs["reply_markup"].inline_keyboard
-        self.assertEqual([r[0].text for r in options], ["🤍 6 месяцев — 204 €", "🤍 12 месяцев — 348,50 €"])
+        self.assertEqual([r[0].text for r in options], [
+            "🤍 6 месяцев — 204 €", "🤍 12 месяцев — 348,50 €", "🎁 Подарить со скидкой 15%",
+        ])
         tap(options[0][0].callback_data)
         self.api.checkout.Session.expire.assert_not_called()
         tap(message.edit_text.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data)
         self.assertEqual(self.query("SELECT total_minor FROM newme27_orders"), [(20400,)])
+
+    def test_discounted_gift_checkout_and_certificate_once(self):
+        self.active("sub_6")
+        bot = self.bot
+        access = "SELECT paid,expiry_date,auto_renew,stripe_subscription_id FROM users ORDER BY telegram_id"
+        self.query("INSERT INTO users (telegram_id,paid) VALUES (456,false)")
+        before = self.query(access)
+        prices = {
+            "price_gift_6m": 24000, "price_gift_12m": 41000,
+        }
+        def price_lookup(pid):
+            return dict(id=pid, product="prod_"+pid, type="one_time", currency="eur",
+                        active=True, unit_amount=prices[pid])
+
+        for uid, tariff, total, days in [(123, "gift_6m", 20400, 180), (456, "gift_12m", 34850, 365)]:
+            sid = f"cs_gift_{uid}"
+            msg = SimpleNamespace(chat=SimpleNamespace(type="private"), answer=AsyncMock())
+            callback = SimpleNamespace(message=msg, from_user=SimpleNamespace(id=uid),
+                                       data="nm:abc:gift", answer=AsyncMock())
+            state = bot.FSMContext(storage=bot.PostgresFSMStorage(self.conn),
+                                   key=StorageKey(bot_id=10, chat_id=uid, user_id=uid))
+            asyncio.run(state.set_data({"nonce":"abc", "uid":uid}))
+            with patch.object(bot, "get_db_conn", self.conn), patch.object(bot, "stripe", self.api):
+                self.api.Price.retrieve.side_effect = price_lookup
+                asyncio.run(bot.newme_select(callback, state))
+                rows = msg.answer.await_args.kwargs["reply_markup"].inline_keyboard
+                self.assertEqual([r[0].callback_data for r in rows[:-1]],
+                                 ["gift_tariff:promo:gift_6m", "gift_tariff:promo:gift_12m"])
+                callback.data = "gift_tariff:promo:" + tariff
+                asyncio.run(bot.gift_tariff_selected(callback, state))
+                asyncio.run(state.update_data(certificate_name="Ann", sender_name="Sender"))
+                msg.text = "Hello"
+                asyncio.run(bot.gift_message_received(msg, state))
+                self.assertIn(promo.format_eur(total), msg.answer.await_args.args[0])
+                self.api.checkout.Session.create.side_effect = None
+                self.api.checkout.Session.create.return_value = SimpleNamespace(
+                    id=sid, url="https://example.invalid", expires_at=promo.seconds(promo.END))
+                asyncio.run(bot.gift_pay_callback(callback, state))
+                args = self.api.checkout.Session.create.call_args.kwargs
+            self.assertEqual(args["mode"], "payment")
+            self.assertNotIn("subscription_data", args)
+            self.assertEqual(args["metadata"]["duration_days"], str(days))
+            line, = args["line_items"]
+            self.assertEqual(line["quantity"], 1)
+            self.assertEqual(line["price_data"]["unit_amount"], total)
+            price_data = dict(line["price_data"], id="price_inline", type="one_time")
+            session = dict(id=sid, client_reference_id=str(uid), metadata=args["metadata"], mode="payment",
+                           amount_total=total, currency="eur", payment_status="paid", payment_intent=f"pi_{uid}")
+            with self.flow.transaction() as cur:
+                for attempt in (1, 2):
+                    cur.execute("SELECT * FROM gift_access_grants WHERE stripe_session_id=%s FOR UPDATE", (sid,))
+                    gift = bot.gift_row_dict(cur,cur.fetchone())
+                    self.assertIsNotNone(gift)
+                    self.assertFalse(bot.validate_gift_payment_proof(session, line, price_data, gift))
+                    bot.mark_gift_paid_and_enqueue(cur, f"evt_{uid}_{attempt}", "checkout.session.completed",
+                                                   session, line, price_data, gift)
+            self.assertEqual(self.query("SELECT status,amount_total FROM gift_access_grants WHERE stripe_session_id=%s",
+                                        (sid,)), [("paid_unclaimed",total)])
+            self.assertEqual(self.query("SELECT amount_paid FROM payment_events WHERE telegram_id=%s", (uid,)),
+                             [(total,)])
+            self.assertEqual(self.query("SELECT status FROM message_delivery_events WHERE telegram_id=%s "
+                                        "AND delivery_type='gift_certificate_buyer'", (uid,)), [("pending",)])
+            with self.assertRaises(promo.Unsafe):
+                self.flow.ordinary_offer(uid)
+        self.assertEqual(self.query(access), before)
+        self.api.Subscription.modify.assert_not_called()
+        self.api.Subscription.create.assert_not_called()
+
+    def test_gift_deadline_hold_verifies_order_and_never_charges_after_cutoff(self):
+        last = promo.END - timedelta(seconds=1)
+        with patch.object(promo, "now", return_value=last):
+            self.assertEqual(promo.gift_checkout_options(promo.END - timedelta(minutes=45), "id"),
+                             {"expires_at": promo.seconds(promo.END)})
+            options = promo.gift_checkout_options(last, "id")
+            self.assertEqual(options["payment_intent_data"]["capture_method"], "manual")
+            self.assertGreaterEqual(options["expires_at"], promo.seconds(last + timedelta(minutes=30)))
+        with patch.object(promo, "now", return_value=promo.END):
+            with self.assertRaises(promo.Unsafe):
+                promo.gift_checkout_options(last, "id")
+        bot = self.bot
+        api = self.api.PaymentIntent
+        api.retrieve.side_effect = api.capture.side_effect = None
+        for uid, at in [(123, last), (456, promo.END)]:
+            tariff = "gift_6m"
+            q = promo.gift_quote(dict(id="price_gift_6m", product="prod", type="one_time",
+                                      currency="eur", active=True, unit_amount=24000), tariff)
+            sid = f"cs_hold_{uid}"
+            with self.flow.transaction() as cur:
+                row = bot.create_gift_checkout_draft(cur, uid, tariff, "A", "B", "")
+                promo.reserve_gift(cur, uid, row, False, q)
+                bot.mark_gift_checkout_open(cur, row["id"], "checkout_pending", sid, "https://example.invalid")
+            gid = str(row["id"])
+            metadata = dict(payment_kind=bot.GIFT_PAYMENT_KIND, gift_id=gid, purchaser_telegram_id=str(uid),
+                            tariff_code=tariff, duration_days="180", campaign="newme27",
+                            deadline_hold="1", base_price=q["base"])
+            pi = f"pi_{uid}"
+            session = dict(id=sid, client_reference_id=str(uid), metadata=metadata, status="complete",
+                           payment_status="unpaid", mode="payment", payment_intent=pi, amount_total=20400, currency="eur")
+            line = dict(quantity=1)
+            price_obj = dict(type="one_time", currency="eur", product="prod", unit_amount=20400)
+            api.retrieve.return_value = dict(id=pi, capture_method="manual", amount=20400, currency="eur",
+                                             amount_capturable=20400, status="requires_capture",
+                                             metadata={"newme27_gift":gid})
+            api.capture.return_value = dict(id=pi, status="succeeded", amount_received=20400)
+            api.cancel.return_value = dict(id=pi, status="canceled")
+            api.reset_mock()
+            paid = (dict(session, payment_status="paid"), line, price_obj)
+            with patch.object(bot, "get_db_conn", self.conn), patch.object(bot, "stripe", self.api), \
+                    patch.object(bot, "fetch_gift_checkout_payment_proof", return_value=paid), \
+                    patch.object(promo, "now", return_value=at):
+                with self.assertRaises(promo.Unsafe):
+                    bot.settle_newme_gift_checkout(dict(session,amount_total=1), line, price_obj)
+                api.capture.assert_not_called()
+                result = bot.settle_newme_gift_checkout(session,line,price_obj)
+                if at < promo.END:
+                    self.assertEqual(result, paid)
+                    api.capture.assert_called_once_with(pi, idempotency_key="gift:capture:"+gid)
+                    api.cancel.assert_not_called()
+                else:
+                    self.assertIsNone(result)
+                    self.assertIsNone(bot.settle_newme_gift_checkout(session,line,price_obj))
+                    api.capture.assert_not_called()
+                    api.cancel.assert_called_once_with(pi, idempotency_key="gift:void:"+gid)
+                    self.assertEqual(self.query("SELECT status FROM gift_access_grants WHERE id=%s", (gid,)),
+                                     [("cancelled",)])
 
     def test_switch_rechecks_live_payment_proof_and_owner(self):
         session = self.ordinary()
