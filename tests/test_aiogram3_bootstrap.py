@@ -8553,10 +8553,14 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(options["parse_mode"], "HTML")
             self.assertTrue(text.startswith("🎁 <b>Ваш новогодний подарок уже здесь!</b>\n\n"))
             self.assertIn("<b>скидку 15% на абонемент в клуб 🤍</b>", text)
-            self.assertIn("✨ <b>6 месяцев вместе</b>\n<s>240 €</s> → <b>204 €</b>\nВы экономите 36 €", text)
-            self.assertIn("✨ <b>12 месяцев вместе</b>\n<s>410 €</s> → <b>348,50 €</b>\nВы экономите 61,50 €", text)
-            self.assertIn("С любовью,\nНаталия 🤍\n\n<i>Предложение действует до 31 декабря 2026 года", text)
-            self.assertTrue(text.endswith("Промокод можно использовать один раз.</i>"))
+            self.assertNotIn("Вы экономите", text)
+            self.assertIn("✨ <b>6 месяцев вместе</b>\n<s>240 €</s> → <b>204 €</b>\n<b>Всего 34 € в месяц</b>", text)
+            self.assertIn("✨ <b>12 месяцев вместе</b>\n<s>410 €</s> → <b>348,50 €</b>\n<b>Всего ≈ 29,04 € в месяц</b>", text)
+            self.assertIn("<i>Абонемент оплачивается целиком за выбранный период.</i>", text)
+            self.assertTrue(text.endswith(
+                "С любовью,\nНаталия 🤍\n\n<i>Предложение действует до 23:59 22 декабря 2026 года "
+                "по времени Вильнюса. Воспользоваться промокодом можно один раз.</i>"
+            ))
             nonce = state.set_data.await_args.args[0]["nonce"]
             rows = options["reply_markup"].inline_keyboard
             self.assertEqual([[(b.text, b.callback_data) for b in row] for row in rows], [
@@ -8571,6 +8575,22 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
         message.chat.type = "private"
         message.text = "NEWME27x"
         self.assertFalse((await handler.check(message, raw_state=None))[0])
+
+    @patch.dict(os.environ, NEWME27_ENABLED="true")
+    async def test_newme_existing_link_is_not_resent_across_midnight(self):
+        promo = self.main.newme27
+        message = FakeMessage()
+        message.text = "NEWME_27"
+        with patch.object(self.main, "newme_campaign") as factory, patch.object(
+            self.main, "save_telegram_user_profile"
+        ), patch.object(promo, "now", side_effect=[promo.END - timedelta(seconds=1), promo.END]):
+            campaign = factory.return_value
+            campaign.current.return_value = {"state": "open", "order_id": "test"}
+            campaign.session.return_value = {"status": "open", "url": "https://example.invalid"}
+            await self.main.newme_code(message, FakeState())
+            campaign.session.assert_called_once()
+            campaign.checkout.assert_not_called()
+        self.assertEqual(message.answers, [("Акция завершена или отключена.", {})])
 
     @patch.dict(os.environ, NEWME27_ENABLED="false")
     async def test_inline_keyboards_keep_expected_callback_data_and_urls(self):
