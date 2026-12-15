@@ -3077,35 +3077,18 @@ def subscription_refund_proof_from_event(event_type, event_object):
 
 
 async def enrich_subscription_refund_proof(proof):
-    retrieved_charge = None
-    if proof.get("charge_id") and (not proof.get("invoice_id") or not proof.get("customer_id")):
-        charge = await asyncio.to_thread(stripe.Charge.retrieve, proof["charge_id"], expand=["invoice"])
-        retrieved_charge = charge
-        proof["invoice_id"] = proof.get("invoice_id") or stripe_refund_object_id(stripe_value(charge, "invoice"))
-        proof["customer_id"] = proof.get("customer_id") or stripe_refund_object_id(stripe_value(charge, "customer"))
-        proof["payment_intent_id"] = proof.get("payment_intent_id") or stripe_refund_object_id(stripe_value(charge, "payment_intent"))
-        proof["currency"] = proof.get("currency") or stripe_value(charge, "currency")
-        if not proof.get("amount_refunded"):
-            proof["amount_refunded"] = int(stripe_value(charge, "amount_refunded") or 0)
-    expanded_invoice = stripe_value(retrieved_charge, "invoice") if retrieved_charge is not None else None
-    if proof.get("invoice_id") and not proof.get("subscription_id") and expanded_invoice is not None and not isinstance(expanded_invoice, str):
-        invoice = expanded_invoice
-        proof["subscription_id"] = stripe_refund_object_id(stripe_value(invoice, "subscription")) or stripe_refund_object_id(
-            stripe_value(invoice, "parent", "subscription_details", "subscription")
-        )
-        proof["customer_id"] = proof.get("customer_id") or stripe_refund_object_id(stripe_value(invoice, "customer"))
-    elif proof.get("invoice_id") and not proof.get("subscription_id") and retrieved_charge is None:
-        invoice = await asyncio.to_thread(stripe.Invoice.retrieve, proof["invoice_id"])
-        proof["subscription_id"] = stripe_refund_object_id(stripe_value(invoice, "subscription")) or stripe_refund_object_id(
-            stripe_value(invoice, "parent", "subscription_details", "subscription")
-        )
-        proof["customer_id"] = proof.get("customer_id") or stripe_refund_object_id(stripe_value(invoice, "customer"))
-    return proof
+    return await asyncio.to_thread(subscription_refund_scan.webhook_proof, stripe, proof)
 
 
 def subscription_refund_review_text(proof, reason, telegram_id=None):
+    action = (
+        "Проверьте автопродление в Stripe до следующего списания. Подписка не отменена."
+        if reason == "check_stripe_auto_renewal"
+        else "Сверьте возврат, оплаченный период и другие основания доступа."
+    )
     return (
         "🚨 Refund requires manual review\n\n"
+        f"{action}\n"
         f"reason: {reason}\n"
         f"telegram_id: {telegram_id if telegram_id is not None else 'unknown'}\n"
         f"refund_id: {safe_log_id(proof.get('refund_id')) or 'none'}\n"
@@ -3139,6 +3122,15 @@ def insert_subscription_refund_reconciliation(
             else f"event:{event_id}"
         )
         proof["reconciliation_key"] = reconciliation_key
+    refund_id = proof.get("refund_id")
+    if refund_id and reconciliation_key.startswith("charge:"):
+        # A legacy refund:* audit row may already own the unique refund ID.
+        cur.execute("""
+            SELECT 1 FROM subscription_refund_reconciliations
+            WHERE refund_id = %s AND reconciliation_key <> %s
+        """, (refund_id, reconciliation_key))
+        if cur.fetchone():
+            refund_id = None
     cur.execute(
         """
         INSERT INTO subscription_refund_reconciliations (
@@ -3149,6 +3141,7 @@ def insert_subscription_refund_reconciliation(
         )
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (reconciliation_key) DO UPDATE SET
+            refund_id = COALESCE(subscription_refund_reconciliations.refund_id, EXCLUDED.refund_id),
             stripe_event_id = EXCLUDED.stripe_event_id,
             charge_id = COALESCE(EXCLUDED.charge_id, subscription_refund_reconciliations.charge_id),
             payment_intent_id = COALESCE(EXCLUDED.payment_intent_id, subscription_refund_reconciliations.payment_intent_id),
@@ -3170,7 +3163,7 @@ def insert_subscription_refund_reconciliation(
         """,
         (
             reconciliation_key,
-            proof.get("refund_id"),
+            refund_id,
             event_id,
             proof.get("charge_id"),
             proof.get("payment_intent_id"),
@@ -3259,7 +3252,7 @@ def enqueue_subscription_refund_review(cur, event_id, proof, reason, telegram_id
     )
     return enqueue_stripe_admin_message(
         cur,
-        event_id,
+        "refund-review:" + safe_delivery_hash(proof["reconciliation_key"] + ":" + reason),
         "subscription_refund_review_required",
         subscription_refund_review_text(proof, reason, telegram_id),
         severity="CRITICAL",
@@ -3333,6 +3326,10 @@ def enqueue_subscription_refund_group_removal(cur, telegram_id, reason="subscrip
             claimed_at = NULL,
             lease_until = NULL,
             telegram_removed_at = NULL,
+            telegram_banned_at = NULL,
+            stripe_canceled_at = NULL,
+            stripe_subscription_id = NULL,
+            access_expiry = NULL,
             db_finalized_at = NULL,
             attempt_count = 0,
             last_error = NULL,
@@ -3407,9 +3404,12 @@ def apply_subscription_refund_reconciliation(cur, event_id, proof, source="strip
         else f"event:{event_id}"
     )
     proof["reconciliation_key"] = reconciliation_key
+    # A webhook and the hourly job can race before the first audit row exists.
+    if proof.get("verified_invoice_scan") or proof.get("review_reason"):
+        cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("refund:" + reconciliation_key,))
     cur.execute(
         """
-        SELECT reconciliation_result
+        SELECT reconciliation_result, id, review_reason
         FROM subscription_refund_reconciliations
         WHERE reconciliation_key = %s
         FOR UPDATE
@@ -3418,15 +3418,15 @@ def apply_subscription_refund_reconciliation(cur, event_id, proof, source="strip
     )
     existing = cur.fetchone()
     if existing and existing[0] in (SUBSCRIPTION_REFUND_ACCESS_REVOKED, SUBSCRIPTION_REFUND_ALREADY_RECONCILED):
-        insert_subscription_refund_reconciliation(
-            cur,
-            event_id,
-            proof,
-            existing[0],
-            event_type=event_type,
-            review_reason="final_state_duplicate",
-        )
+        record_subscription_refund_event(cur, existing[1], event_id, event_type)
         return {"result": SUBSCRIPTION_REFUND_ALREADY_RECONCILED, "reason": existing[0]}
+    if proof.get("review_reason"):
+        reason = proof["review_reason"]
+        if existing and existing[2] == reason:
+            record_subscription_refund_event(cur, existing[1], event_id, event_type)
+        else:
+            enqueue_subscription_refund_review(cur, event_id, proof, reason, event_type=event_type)
+        return {"result": SUBSCRIPTION_REFUND_REVIEW_REQUIRED, "reason": reason}
     if proof.get("pending_refunds"):
         enqueue_subscription_refund_review(cur, event_id, proof, "pending_refunds_present", event_type=event_type)
         return {"result": SUBSCRIPTION_REFUND_REVIEW_REQUIRED, "reason": "pending_refunds_present"}
@@ -3456,7 +3456,7 @@ def apply_subscription_refund_reconciliation(cur, event_id, proof, source="strip
 
     review_reason = None
     if proof.get("verified_invoice_scan") and (
-        not payment_customer_id or not payment_subscription_id or telegram_id in ADMIN_IDS
+        not payment_customer_id or not payment_subscription_id or not telegram_id or telegram_id in ADMIN_IDS
     ):
         review_reason = "scan_identity_requires_review"
     elif proof.get("amount_refunded") != original_amount:
@@ -3519,6 +3519,15 @@ def apply_subscription_refund_reconciliation(cur, event_id, proof, source="strip
         enqueue_subscription_refund_review(cur, event_id, proof, "current_subscription_mismatch", telegram_id=telegram_id, event_type=event_type)
         return {"result": SUBSCRIPTION_REFUND_REVIEW_REQUIRED, "reason": "current_subscription_mismatch", "telegram_id": telegram_id}
     if proof.get("verified_invoice_scan"):
+        now = datetime.utcnow()
+        if (not old_expiry or old_expiry <= now or payment_period_end <= now
+                or user_customer_id != payment_customer_id
+                or user_subscription_id not in (None, payment_subscription_id)
+                or abs((old_expiry - payment_period_end).total_seconds()) > SUBSCRIPTION_REFUND_EXPIRY_TOLERANCE_SECONDS
+                or (proof.get("stripe_period_end") and proof["stripe_period_end"] != payment_period_end)):
+            reason = "unconfirmed_current_period"
+            enqueue_subscription_refund_review(cur, event_id, proof, reason, telegram_id=telegram_id, event_type=event_type)
+            return {"result": SUBSCRIPTION_REFUND_REVIEW_REQUIRED, "reason": reason, "telegram_id": telegram_id}
         # A refunded upgrade must never consume the remainder of an older entitlement.
         cur.execute("""
             SELECT 1 FROM payment_events
@@ -3528,10 +3537,20 @@ def apply_subscription_refund_reconciliation(cur, event_id, proof, source="strip
             SELECT 1 FROM access_events WHERE telegram_id = %s
               AND ((event_type = 'stripe_invoice_paid' AND old_expiry > (NOW() AT TIME ZONE 'UTC')
                     AND stripe_event_id = (SELECT stripe_event_id FROM payment_events WHERE id = %s))
-                   OR (event_type IN ('manual_set_expiry', 'manual_give_access', 'gift_access_applied')
+                   OR (event_type IN ('manual_set_expiry', 'manual_give_access', 'manual_restore_access',
+                                      'gift_access_applied', 'gift_access_redeemed', 'newme27_prepaid')
                        AND new_expiry > (NOW() AT TIME ZONE 'UTC')))
+            UNION ALL
+            SELECT 1 FROM gift_access_grants WHERE recipient_telegram_id = %s
+              AND status = 'redeemed' AND applied_expiry > (NOW() AT TIME ZONE 'UTC')
+            UNION ALL
+            SELECT 1 FROM newme27_orders WHERE telegram_id = %s
+              AND state IN ('creating','open','capturing','paid','review','refund_review')
+            UNION ALL
+            SELECT 1 FROM users WHERE telegram_id = %s
+              AND (payment_failed IS TRUE OR grace_period_end > NOW())
             LIMIT 1
-        """, (telegram_id, payment_event_id, telegram_id, payment_event_id))
+        """, (telegram_id, payment_event_id, telegram_id, payment_event_id, telegram_id, telegram_id, telegram_id))
         if cur.fetchone():
             reason = "overlapping_access_requires_review"
             enqueue_subscription_refund_review(cur, event_id, proof, reason, telegram_id=telegram_id, event_type=event_type)
@@ -3651,6 +3670,25 @@ def apply_subscription_refund_reconciliation(cur, event_id, proof, source="strip
         original_amount=original_amount,
         access_revoked_at=now,
     )
+    if proof.get("verified_invoice_scan") and proof.get("refund_id"):
+        # Link the older refund webhook without losing its event history or revoking twice.
+        cur.execute("""
+            UPDATE subscription_refund_reconciliations
+            SET reconciliation_result = %s, review_reason = NULL, updated_at = NOW(),
+                original_payment_event_id = %s, telegram_id = %s, invoice_id = %s,
+                customer_id = %s, subscription_id = %s, original_amount = %s, is_full_refund = TRUE
+            WHERE reconciliation_key = %s AND refund_id = %s AND charge_id = %s AND payment_intent_id = %s
+              AND reconciliation_result = 'review_required' AND review_reason = 'missing_payment_match_ids'
+              AND original_payment_event_id IS NULL AND invoice_id IS NULL
+              AND (telegram_id IS NULL OR telegram_id = %s)
+              AND (customer_id IS NULL OR customer_id = %s)
+              AND (subscription_id IS NULL OR subscription_id = %s)
+              AND (amount_refunded IS NULL OR amount_refunded = %s)
+              AND (currency IS NULL OR currency = %s)
+        """, (SUBSCRIPTION_REFUND_ALREADY_RECONCILED, payment_event_id, telegram_id, proof["invoice_id"],
+              payment_customer_id, payment_subscription_id, original_amount, "refund:" + proof["refund_id"],
+              proof["refund_id"], proof["charge_id"], proof["payment_intent_id"], telegram_id,
+              payment_customer_id, payment_subscription_id, original_amount, original_currency))
     enqueue_stripe_admin_message(
         cur,
         event_id,
@@ -7854,6 +7892,8 @@ def mark_subscription_removal_status(
         "telegram_removed": "telegram_removed_at = COALESCE(telegram_removed_at, NOW()),",
         "db_finalized": "db_finalized_at = COALESCE(db_finalized_at, NOW()),",
     }.get(status, "")
+    if status == "telegram_failed" and error_text == "refund_removal_unconfirmed":
+        fields = "telegram_banned_at = NULL,"
     lease_fields = (
         "owner_id = NULL, claimed_at = NULL, lease_until = NULL,"
         if status in ("cancelled", "not_due", "superseded")
@@ -7921,7 +7961,7 @@ def fetch_subscription_removal_context(telegram_id):
         cur.execute(
             """
             SELECT stripe_subscription_id, access_expiry, stripe_canceled_at,
-                   telegram_banned_at, telegram_removed_at, status
+                   telegram_banned_at, telegram_removed_at, status, reason
             FROM subscription_removal_events
             WHERE telegram_id = %s
             """,
@@ -9913,11 +9953,12 @@ async def ban_user_logic(telegram_id, cur=None):
         telegram_banned_at,
         telegram_removed_at,
         removal_status,
-    ) = removal_context or (None, None, None, None, None, None)
+    ) = removal_context[:6] if removal_context else (None,) * 6
+    refund_removal = bool(removal_context and removal_context[6:] == ("subscription_refund_reconciled",))
     effective_subscription_id = removal_subscription_id or stripe_subscription_id
     effective_expiry = removal_access_expiry or expiry_date
     now = datetime.utcnow()
-    reason = "subscription_expired"
+    reason = "subscription_refund_reconciled" if refund_removal else "subscription_expired"
     grace = grace_period_end
     live_stripe_status = None
     live_invoice_status = None
@@ -10256,6 +10297,17 @@ async def ban_user_logic(telegram_id, cur=None):
                     return "ownership_lost"
             mark_owned("telegram_failed", e)
             return "unban_failed"
+        if refund_removal:
+            try:
+                member = await bot.get_chat_member(chat_id=int(GROUP_ID), user_id=int(telegram_id))
+                confirmed = member.status == "left"
+            except Exception:
+                confirmed = False
+            if not confirmed:
+                if not mark_owned("telegram_failed", "refund_removal_unconfirmed"):
+                    return "ownership_lost"
+                logging.warning("REFUND_REMOVAL_UNCONFIRMED: retry scheduled")
+                return "kick_failed"
         if ban_performed and mark_banned_owned() is False:
             logging.warning(
                 "STALE_LATE_BAN_DETECTED: telegram_id=%s, removal_generation=%s",

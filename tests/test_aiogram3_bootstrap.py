@@ -8821,7 +8821,7 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("stripe_admin_message", str(conn.cursor_obj.queries))
 
     def test_subscription_refund_duplicate_is_idempotent(self):
-        conn = FakeConnection(fetches=[(self.main.SUBSCRIPTION_REFUND_ACCESS_REVOKED,)])
+        conn = FakeConnection(fetches=[(self.main.SUBSCRIPTION_REFUND_ACCESS_REVOKED, 1, None)])
 
         result = self.main.apply_subscription_refund_reconciliation(
             conn.cursor_obj,

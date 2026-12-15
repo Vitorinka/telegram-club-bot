@@ -1,5 +1,6 @@
 import asyncio
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 import subscription_refund_scan as scan
@@ -19,9 +20,39 @@ class RefundScanTest(unittest.TestCase):
         self.api.Invoice.retrieve.return_value = self.invoice
         self.api.Refund.list.return_value = self.page
         self.api.Charge.retrieve.return_value = self.charge
+        self.end = datetime.utcnow().replace(microsecond=0) + timedelta(days=100)
+        self.sub = dict(id="sub_1", customer="cus_1", status="active", latest_invoice="in_1",
+                        cancel_at_period_end=True, current_period_end=int(self.end.replace(tzinfo=timezone.utc).timestamp()))
+        self.api.Subscription.retrieve.return_value = self.sub
+        self.api.Subscription.list.return_value = dict(data=[self.sub], has_more=False)
+        self.api.InvoicePayment.list.return_value = dict(data=[dict(invoice="in_1", status="paid")], has_more=False)
 
     def proof(self):
-        return scan.verified_refund(self.api, "in_1")
+        return scan.inspect_invoice(self.api, "in_1")
+
+    def test_webhook_and_scan_use_same_charge_and_proof(self):
+        event = dict(charge_id="ch_1", payment_intent_id="pi_1", refund_status="succeeded")
+        self.assertEqual(scan.webhook_proof(self.api, event), self.proof())
+        self.api.InvoicePayment.list.assert_called_once_with(
+            payment={"type": "payment_intent", "payment_intent": "pi_1"}, limit=2)
+        for key in ("charge_id", "payment_intent_id"):
+            result = scan.webhook_proof(self.api, dict(event, **{key: "wrong"}))
+            self.assertIn("review_reason", result)
+        self.api.InvoicePayment.list.return_value["has_more"] = True
+        self.assertIn("review_reason", scan.webhook_proof(self.api, event))
+        for status in ("pending", "failed", "canceled"):
+            result = scan.webhook_proof(self.api, dict(event, refund_status=status))
+            self.assertNotIn("verified_invoice_scan", result)
+
+    def test_live_renewal_or_another_subscription_is_review_only(self):
+        with patch.dict(self.sub, cancel_at_period_end=False):
+            self.assertEqual(self.proof()["review_reason"], "check_stripe_auto_renewal")
+        with patch.dict(self.sub, latest_invoice="in_later"):
+            self.assertIn("review_reason", self.proof())
+        self.api.Subscription.list.return_value["data"].append(dict(id="sub_other", status="active"))
+        self.assertIn("review_reason", self.proof())
+        self.api.Subscription.delete.assert_not_called()
+        self.api.Subscription.modify.assert_not_called()
 
     def test_dashboard_refund_without_charge_invoice(self):
         proof = self.proof()
@@ -40,7 +71,10 @@ class RefundScanTest(unittest.TestCase):
             (self.page, "data", []), (self.invoice["payments"], "data", [self.payment]*2),
         ]:
             with self.subTest(key=key, bad=bad), patch.dict(obj, {key: bad}):
-                self.assertIsNone(self.proof())
+                proof = self.proof()
+                self.assertFalse(proof and proof.get("verified_invoice_scan"))
+                if proof:
+                    self.assertIn("review_reason", proof)
 
     def test_two_successful_parts(self):
         self.page["data"] = [dict(self.refund, amount=a) for a in (14000, 10000)]
@@ -82,7 +116,7 @@ class RefundScanTest(unittest.TestCase):
             ns[name] = MagicMock()
         exec(compile(tree, "main.py", "exec"), ns)
         now = datetime.utcnow()
-        end = now + timedelta(days=100)
+        end = self.end
         row = (1, 42, 24000, "eur", "cus_1", "sub_1", "adjustment", "succeeded", end, now)
         for idx in (3, 4, 5, 6, None):
             cur = MagicMock()
@@ -93,6 +127,6 @@ class RefundScanTest(unittest.TestCase):
             cur.fetchone.side_effect = reads
             result = ns["apply_subscription_refund_reconciliation"](
                 cur, "scan_ch_1", self.proof(), source="stripe_refund_scan")
-            self.assertIn("adjustment", cur.execute.call_args_list[1].args[0])
+            self.assertIn("adjustment", cur.execute.call_args_list[2].args[0])
             self.assertEqual(result["result"], "access_revoked" if idx is None else "review_required")
             self.assertEqual(ns["enqueue_subscription_refund_group_removal"].call_count, int(idx is None))

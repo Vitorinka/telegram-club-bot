@@ -13677,7 +13677,7 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
         conn = self.get_conn()
         try:
             with conn.cursor() as cur:
-                for uid in (801, 802):
+                for uid in range(801, 806):
                     cur.execute("""
                         INSERT INTO users (telegram_id, paid, expiry_date, auto_renew,
                                            stripe_customer_id, stripe_subscription_id)
@@ -13695,29 +13695,135 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
                     cur.execute("""
                         INSERT INTO access_events (telegram_id, stripe_event_id, event_type, old_expiry, new_expiry)
                         VALUES (%s, %s, 'stripe_invoice_paid', %s, %s)
-                    """, (uid, f"evt_{uid}", end - timedelta(days=180 if uid == 801 else 60), end))
+                    """, (uid, f"evt_{uid}", end - timedelta(days=60 if uid == 802 else 180), end))
                     cur.execute("""
                         INSERT INTO subscription_refund_reconciliations
                             (reconciliation_key, charge_id, reconciliation_result, review_reason)
                         VALUES (%s, %s, 'review_required', 'missing_payment_match_ids')
                     """, (f"charge:ch_{uid}", f"ch_{uid}"))
+                for uid, kind in [(803, "manual_give_access"), (804, "gift_access_redeemed"), (805, "newme27_prepaid")]:
+                    cur.execute("""
+                        INSERT INTO access_events (telegram_id, event_type, new_expiry, created_at)
+                        VALUES (%s, %s, %s, NOW() - INTERVAL '1 day')
+                    """, (uid, kind, end))
+                cur.execute("""
+                    INSERT INTO subscription_refund_reconciliations
+                        (reconciliation_key, refund_id, charge_id, payment_intent_id, reconciliation_result, review_reason)
+                    VALUES ('refund:re_801', 're_801', 'ch_801', 'pi_801', 'review_required', 'missing_payment_match_ids')
+                """)
             conn.commit()
         finally:
             conn.close()
-        self.assertEqual(scan.candidates(self.get_conn), ["in_801", "in_802"])
-        for uid, results in [(801, ["access_revoked", "already_reconciled"]),
-                             (802, ["review_required", "review_required"])]:
+        invoices = [f"in_{uid}" for uid in range(801, 806)]
+        self.assertEqual(scan.candidates(self.get_conn), invoices)
+        for uid in range(801, 806):
+            results = ["access_revoked", "already_reconciled"] if uid == 801 else ["review_required"] * 2
             proof = dict(reconciliation_key=f"charge:ch_{uid}", charge_id=f"ch_{uid}",
+                         refund_id=f"re_{uid}", payment_intent_id=f"pi_{uid}",
                          invoice_id=f"in_{uid}", customer_id=f"cus_{uid}", subscription_id=f"sub_{uid}",
                          amount_refunded=24000, currency="eur", refund_status="succeeded", verified_invoice_scan=True)
             for expected in results:
                 self.assertEqual(scan.apply_verified(self.get_conn, main.apply_subscription_refund_reconciliation,
                                                      proof.copy()), expected)
-        self.assertEqual(scan.candidates(self.get_conn), ["in_802"])
-        self.assertEqual(self.query_one("SELECT paid, expiry_date FROM users WHERE telegram_id=802"), (True, end))
+        self.assertEqual(scan.candidates(self.get_conn), invoices[1:])
+        self.assertEqual(self.query_all("SELECT paid, expiry_date FROM users WHERE telegram_id BETWEEN 802 AND 805"),
+                         [(True, end)] * 4)
+        self.assertEqual(self.query_one("""
+            SELECT r.reconciliation_result, r.review_reason, r.invoice_id, p.telegram_id
+            FROM subscription_refund_reconciliations r JOIN payment_events p ON p.id=r.original_payment_event_id
+            WHERE refund_id='re_801'
+        """), ("already_reconciled", None, "in_801", 801))
         self.assertEqual(self.query_all("SELECT telegram_id, status FROM subscription_removal_events"), [(801, "pending")])
         self.assertEqual(self.query_all("SELECT telegram_id, event_type FROM access_events WHERE source='stripe_refund_scan'"),
                          [(801, main.SUBSCRIPTION_REFUND_REVOKE_EVENT)])
+
+    def test_dashboard_refund_webhook_scan_and_telegram_retry_real_postgres(self):
+        main = import_main()
+        run_migrations(self.get_conn)
+        end = datetime.utcnow().replace(microsecond=0) + timedelta(days=80)
+        self.insert_recovery_user(803, paid=True, expiry_date=end, auto_renew=False,
+                                  stripe_customer_id="cus_803", stripe_subscription_id="sub_803")
+        conn = self.get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO payment_events(telegram_id,stripe_event_id,event_type,invoice_id,
+                        stripe_customer_id,stripe_subscription_id,payment_kind,billing_reason,
+                        payment_status,period_end,amount_paid,currency)
+                    VALUES (803,'evt_old','invoice.payment_succeeded','in_803','cus_803','sub_803',
+                            'recurring','subscription_cycle','succeeded',%s,24000,'eur')
+                """, (end,))
+                cur.execute("""
+                    INSERT INTO subscription_removal_events(telegram_id,reason,status,stripe_subscription_id,
+                        telegram_banned_at,telegram_removed_at,db_finalized_at,stripe_canceled_at)
+                    VALUES (803,'subscription_expired','db_finalized','sub_old',NOW(),NOW(),NOW(),NOW())
+                """)
+            conn.commit()
+        finally:
+            conn.close()
+        api = mock.Mock()
+        refund = dict(id="re_803", charge="ch_803", payment_intent="pi_803", amount=24000,
+                      currency="eur", status="succeeded")
+        charge = dict(id="ch_803", payment_intent="pi_803", customer="cus_803", refunded=True,
+                      amount=24000, amount_refunded=24000, currency="eur")
+        api.Charge.retrieve.return_value = charge
+        api.InvoicePayment.list.return_value = dict(has_more=False, data=[dict(invoice="in_803", status="paid")])
+        api.Invoice.retrieve.return_value = dict(id="in_803", status="paid", amount_paid=24000,
+            customer="cus_803", subscription="sub_803", currency="eur", payment_intent="pi_803")
+        api.Refund.list.return_value = dict(has_more=False, data=[refund])
+        api.Subscription.retrieve.return_value = dict(id="sub_803",status="active",customer="cus_803",
+            cancel_at_period_end=True,latest_invoice="in_803",current_period_end=main.newme27.seconds(end))
+        api.Subscription.list.return_value = dict(has_more=False, data=[api.Subscription.retrieve.return_value])
+        request = SimpleNamespace(headers={"Stripe-Signature":"sig","Content-Type":"application/json"},
+                                  path="/stripe-payment",host="club.example",read=mock.AsyncMock(return_value=b"{}"))
+
+        def send(key, kind, obj):
+            event = SimpleNamespace(id=key, type=kind, created=int(datetime.utcnow().timestamp()),
+                                    data=SimpleNamespace(object=obj))
+            with mock.patch.object(main, "construct_verified_stripe_event", return_value=event):
+                self.assertEqual(asyncio.run(main.stripe_webhook(request)).status, 200)
+
+        def scan():
+            return asyncio.run(main.subscription_refund_scan.run_scan(
+                api, self.get_conn, main.apply_subscription_refund_reconciliation))
+
+        with mock.patch.object(main,"get_db_conn",self.get_conn), mock.patch.object(main,"stripe",api), \
+                mock.patch.object(main,"notify_admins",mock.AsyncMock()):
+            with mock.patch.dict(refund, amount=12000):
+                send("evt_partial", "refund.created", refund)
+                self.assertEqual(scan()["revoked"], 0)
+                self.assertEqual(self.query_one("SELECT paid FROM users WHERE telegram_id=803"), (True,))
+                self.assertEqual(self.query_one("SELECT COUNT(*) FROM message_delivery_events "
+                                                "WHERE delivery_type='stripe_admin_message'")[0], len(main.ADMIN_IDS))
+            send("evt_full", "refund.updated", refund)
+            send("evt_full", "refund.updated", refund)
+            send("evt_charge", "charge.refunded", charge)
+            self.assertEqual(scan()["revoked"], 0)
+            self.assertEqual(self.query_all("SELECT reconciliation_result,original_amount FROM "
+                                            "subscription_refund_reconciliations"), [("access_revoked",24000)])
+            self.assertEqual(self.query_one("SELECT COUNT(*) FROM access_events WHERE event_type=%s",
+                                            (main.SUBSCRIPTION_REFUND_REVOKE_EVENT,)), (1,))
+            self.assertEqual(self.query_one("SELECT paid,auto_renew FROM users WHERE telegram_id=803"), (False,False))
+            self.assertIn(803, [x[0] for x in main.fetch_expired_access_candidates()])
+            member = SimpleNamespace(status="member")
+            left = SimpleNamespace(status="left")
+            with mock.patch.object(main.bot, "get_chat_member",
+                                   mock.AsyncMock(side_effect=[member,member,member,member,left])), \
+                    mock.patch.object(main.bot, "ban_chat_member",
+                                      mock.AsyncMock(side_effect=[TimeoutError(),True,True])) as ban, \
+                    mock.patch.object(main.bot, "unban_chat_member", mock.AsyncMock()) as unban:
+                for expected in ("kick_failed", "kick_failed", "removed"):
+                    self.assertEqual(asyncio.run(main.ban_user_logic(803)), expected)
+                    if expected == "kick_failed":
+                        self.assertEqual(self.query_one("SELECT status FROM subscription_removal_events "
+                                                       "WHERE telegram_id=803"), ("telegram_failed",))
+                self.assertEqual(ban.await_count, 3)
+                self.assertEqual(unban.await_count, 2)
+            self.assertNotIn(803, [x[0] for x in main.fetch_expired_access_candidates()])
+            self.assertEqual(self.query_one("SELECT status FROM subscription_removal_events WHERE telegram_id=803"),
+                             ("db_finalized",))
+            api.Subscription.delete.assert_not_called()
+            api.Subscription.modify.assert_not_called()
 
     def test_subscription_refund_charge_and_refund_events_share_revoked_payment_concurrently(self):
         main = import_main()
