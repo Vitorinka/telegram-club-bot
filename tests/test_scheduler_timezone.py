@@ -67,12 +67,19 @@ class SchedulerTimezoneTests(unittest.TestCase):
             main.register_scheduler_jobs_once()
         return scheduler
 
-    def test_scheduler_and_all_cron_timezones_are_explicit_and_job_count_is_thirteen(self):
+    def test_scheduler_and_all_cron_timezones_are_explicit_and_job_count_is_fourteen(self):
         scheduler = self.registered_scheduler()
         jobs = scheduler.get_jobs()
-        self.assertEqual(len(jobs), 13)
+        self.assertEqual(len(jobs), 14)
         self.assertEqual(str(scheduler.timezone), "UTC")
         by_func = {job.func: job for job in jobs}
+        scan = by_func[main.scheduled_subscription_refund_scan]
+        self.assertEqual(scan.max_instances, 1)
+        self.assertTrue(scan.coalesce)
+        self.assertEqual(
+            scan.trigger.get_next_fire_time(None, datetime(2026, 12, 15, 8, 13, tzinfo=timezone.utc)),
+            datetime(2026, 12, 15, 9, 12, tzinfo=timezone.utc),
+        )
         self.assertEqual(str(by_func[main.send_weekly_admin_report].trigger.timezone), "Europe/Moscow")
         for func, job in by_func.items():
             if func is not main.send_weekly_admin_report:
@@ -122,6 +129,7 @@ class SchedulerTimezoneTests(unittest.TestCase):
         scheduler = self.registered_scheduler()
         by_func = {job.func: str(job.trigger) for job in scheduler.get_jobs()}
         expected_fragments = {
+            main.scheduled_subscription_refund_scan: "minute='12'",
             main.scheduled_check_subscriptions_and_reminders: "hour='10', minute='0'",
             main.scheduled_enqueue_due_renewal_warnings: "hour='9', minute='0'",
             main.scheduled_process_expired_access: "minute='5'",
