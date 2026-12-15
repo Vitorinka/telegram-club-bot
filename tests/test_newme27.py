@@ -3,6 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import newme27 as promo
 from ops import newme27_test_clock as clocks
@@ -57,11 +58,28 @@ class PromoTests(unittest.TestCase):
 
     def test_deadline_and_kill_switch(self):
         with patch.dict(os.environ, NEWME27_ENABLED="true"):
-            self.assertTrue(promo.valid(" NEWME27 ", promo.END - timedelta(microseconds=1)))
-            self.assertFalse(promo.valid("NEWME27", datetime(2026, 12, 31, 21)))
+            vilnius = ZoneInfo("Europe/Vilnius")
+            midnight = datetime(2026, 12, 23, tzinfo=vilnius)
+            self.assertEqual(promo.END, datetime(2026, 12, 22, 22))
+            self.assertTrue(promo.enabled(datetime(2026, 12, 15, 23, 59, tzinfo=vilnius)))
+            for day in range(16, 23):
+                self.assertTrue(promo.enabled(datetime(2026, 12, day, tzinfo=vilnius)))
+            self.assertFalse(promo.enabled(datetime(2026, 12, 31, tzinfo=vilnius)))
+            for code in (" NEWME27 ", "newme_27", "NewMe 27", "NEWME-27"):
+                self.assertTrue(promo.valid(code, datetime(2026, 12, 22, 21)))
+                for cutoff in (midnight, promo.END):
+                    self.assertTrue(promo.valid(code, cutoff - timedelta(microseconds=1)))
+                    self.assertFalse(promo.valid(code, cutoff))
+                    self.assertFalse(promo.valid(code, cutoff + timedelta(seconds=1)))
             self.assertFalse(promo.valid("NEWME", NOW))
         with patch.dict(os.environ, NEWME27_ENABLED="false"):
             self.assertFalse(promo.valid("NEWME27", NOW))
+
+    def test_monthly_price_rounds_half_up_only_for_display(self):
+        self.assertEqual(promo.monthly_price(20400, "sub_6"), "34 €")
+        self.assertEqual(promo.monthly_price(34850, "sub_12"), "≈ 29,04 €")
+        self.assertEqual(promo.monthly_price(12003, "sub_6"), "≈ 20,01 €")
+        self.assertEqual(promo.monthly_price(36000, "sub_12"), "30 €")
 
     def test_new_and_returning(self):
         for code, days, amount in [("sub_6", 180, 20400), ("sub_12", 365, 34850)]:

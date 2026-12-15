@@ -222,7 +222,7 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(self.flow.load(self.key)["state"], "review")
         self.assertEqual(self.query("SELECT paid FROM users"), [(False,)])
 
-    def test_december_last_day_imminent_renewal_still_blocked(self):
+    def test_campaign_last_day_imminent_renewal_still_blocked(self):
         self.active("sub_1")
         at = promo.END - timedelta(minutes=5)
         self.live[0]["items"]["data"][0]["current_period_end"] = promo.seconds(at + timedelta(hours=24))
@@ -613,6 +613,37 @@ class CampaignTests(unittest.TestCase):
         self.session.update(status="expired")
         self.flow.process(self.key)
         self.assertNotEqual(self.flow.reserve(q)["order_id"], self.key)
+
+    def test_checkout_in_extra_vilnius_hour_uses_new_cutoff(self):
+        at = promo.END - timedelta(minutes=45)
+        with patch.object(promo, "now", return_value=at):
+            q = self.flow.quote(123, "sub_6")
+            order = self.flow.reserve(q)
+            self.query("UPDATE newme27_orders SET created_at=%s WHERE order_id=%s", (at, order["order_id"]))
+            self.flow.checkout(q)
+        self.assertEqual(self.session["expires_at"], promo.seconds(promo.END))
+        with patch.object(promo, "now", return_value=promo.END):
+            with self.assertRaisesRegex(promo.Unsafe, "ended"):
+                self.flow.checkout(q)
+        self.api.checkout.Session.create.assert_called_once()
+
+    def test_open_last_minute_checkout_expires_on_recovery_after_midnight(self):
+        at = promo.END - timedelta(seconds=1)
+        with patch.object(promo, "now", return_value=at):
+            q = self.flow.quote(123, "sub_12")
+            order = self.flow.reserve(q)
+            self.query("UPDATE newme27_orders SET created_at=%s WHERE order_id=%s", (at, order["order_id"]))
+            self.flow.checkout(q)
+            self.flow.process(self.key)
+        self.assertGreaterEqual(self.session["expires_at"], promo.seconds(at + timedelta(minutes=30)))
+        self.api.checkout.Session.expire.assert_not_called()
+        self.api.checkout.Session.expire.return_value = {"id": "cs_test", "status": "expired"}
+        self.query("UPDATE newme27_orders SET next_check=NOW() WHERE order_id=%s", (self.key,))
+        with patch.object(promo, "now", return_value=promo.END):
+            self.flow.recover()
+        self.api.checkout.Session.expire.assert_called_once_with("cs_test")
+        self.assertEqual(self.flow.load(self.key)["state"], "expired")
+        self.api.PaymentIntent.capture.assert_not_called()
 
     def test_late_authorization_is_voided(self):
         self.order()

@@ -11425,6 +11425,7 @@ async def newme_code(message: types.Message, state: FSMContext):
         if current:
             if current["state"] == "open":
                 session = await asyncio.to_thread(campaign.session, current)
+                newme27.require(newme27.enabled(), "ended")
                 if stripe_value(session, "status") == "open" and stripe_value(session, "url"):
                     await message.answer("Вы уже начали оформление NEWME27. Продолжите или отмените его.",
                         reply_markup=newme_payment_keyboard(current["order_id"], stripe_value(session, "url")))
@@ -11467,15 +11468,17 @@ async def show_newme_tariffs(message, state, campaign, uid, replace=None):
         sections.append(
             f"✨ <b>{term} вместе</b>\n"
             f"<s>{newme27.format_eur(original)}</s> → <b>{price}</b>\n"
-            f"Вы экономите {newme27.format_eur(savings)}"
+            f"<b>Всего {newme27.monthly_price(total, code)} в месяц</b>"
         )
         labels[code] = f"🤍 {term} — {price}"
     sections.append(
+        "<i>Абонемент оплачивается целиком за выбранный период.</i>\n\n"
         "Буду рада провести этот год вместе с вами!\n\n"
         "С любовью,\nНаталия 🤍\n\n"
-        "<i>Предложение действует до 31 декабря 2026 года включительно по московскому времени. "
-        "Промокод можно использовать один раз.</i>"
+        "<i>Предложение действует до 23:59 22 декабря 2026 года по времени Вильнюса. "
+        "Воспользоваться промокодом можно один раз.</i>"
     )
+    newme27.require(newme27.enabled(), "ended")
     nonce = secrets.token_hex(8)
     await state.set_data({"nonce": nonce, "uid": uid, "replace": replace})
     await state.set_state(NewMeStates.choose)
@@ -11536,6 +11539,7 @@ async def newme_select(callback: types.CallbackQuery, state: FSMContext):
             url = await asyncio.to_thread(campaign.checkout, q, replace=replace)
             current = await asyncio.to_thread(campaign.current, uid)
             newme27.require(current and current["state"] == "open", "reserved")
+            newme27.require(newme27.enabled(), "ended")
             await callback.message.answer("Оплатите заказ по ссылке. Банк сначала зарезервирует сумму.",
                 reply_markup=newme_payment_keyboard(current["order_id"], url))
             await state.clear()

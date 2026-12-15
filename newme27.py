@@ -12,7 +12,10 @@ from zoneinfo import ZoneInfo
 from checkout_safety import stripe_value as val
 from renewal_notifications import format_eur
 
-END = datetime(2026, 12, 31, 21)
+# The flag is already live: the advertised week must not interrupt early access.
+CAMPAIGN_WEEK = datetime(2026, 12, 16, tzinfo=ZoneInfo("Europe/Vilnius"))
+END_LOCAL = CAMPAIGN_WEEK + timedelta(days=7)
+END = END_LOCAL.astimezone(timezone.utc).replace(tzinfo=None)
 DAYS = {"sub_6": 180, "sub_12": 365}
 LABEL = {"sub_6": "6 месяцев", "sub_12": "12 месяцев"}
 PRICES = {"sub_6": "PRICE_6M", "sub_12": "PRICE_12M"}
@@ -47,7 +50,19 @@ def date(t):
 
 
 def enabled(at=None):
-    return os.getenv("NEWME27_ENABLED", "").lower() == "true" and (at or now()) < END
+    at = at or now()
+    if at.tzinfo is not None:
+        at = at.astimezone(timezone.utc).replace(tzinfo=None)
+    return os.getenv("NEWME27_ENABLED", "").lower() == "true" and at < END
+
+
+def monthly_price(total_minor, code):
+    months = int(code[4:])
+    cents, remainder = divmod(total_minor, months)
+    # Round half a cent up, without converting money to floating point.
+    if remainder * 2 >= months:
+        cents += 1
+    return ("≈ " if remainder else "") + format_eur(cents)
 
 
 def matches(code):
