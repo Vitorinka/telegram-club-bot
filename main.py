@@ -12,6 +12,7 @@ import secrets
 import shutil
 import stripe
 import newme27
+import subscription_refund_scan
 import psycopg2
 import uuid
 from psycopg2 import pool as psycopg2_pool
@@ -3270,6 +3271,9 @@ def enqueue_subscription_refund_review(cur, event_id, proof, reason, telegram_id
 def find_refunded_subscription_payment_event(cur, proof):
     clauses = []
     params = []
+    kinds = "payment_kind IN ('initial_subscription', 'recurring')"
+    if proof.get("verified_invoice_scan") and proof.get("invoice_id"):
+        kinds = f"({kinds} OR (payment_kind = 'adjustment' AND billing_reason = 'subscription_update'))"
     if proof.get("invoice_id"):
         clauses.append("invoice_id = %s")
         params.append(proof["invoice_id"])
@@ -3284,7 +3288,7 @@ def find_refunded_subscription_payment_event(cur, proof):
                stripe_subscription_id, payment_kind, payment_status, period_end, created_at
         FROM payment_events
         WHERE payment_status = 'succeeded'
-          AND payment_kind IN ('initial_subscription', 'recurring')
+          AND {kinds}
           AND ({' OR '.join(clauses)})
         ORDER BY created_at DESC, id DESC
         FOR UPDATE
@@ -3451,7 +3455,11 @@ def apply_subscription_refund_reconciliation(cur, event_id, proof, source="strip
     ) = payment
 
     review_reason = None
-    if proof.get("amount_refunded") != original_amount:
+    if proof.get("verified_invoice_scan") and (
+        not payment_customer_id or not payment_subscription_id or telegram_id in ADMIN_IDS
+    ):
+        review_reason = "scan_identity_requires_review"
+    elif proof.get("amount_refunded") != original_amount:
         review_reason = "amount_mismatch_or_partial_refund"
     elif normalize_currency(proof.get("currency")) != normalize_currency(original_currency):
         review_reason = "currency_mismatch"
@@ -3510,6 +3518,24 @@ def apply_subscription_refund_reconciliation(cur, event_id, proof, source="strip
     if user_subscription_id and payment_subscription_id and user_subscription_id != payment_subscription_id:
         enqueue_subscription_refund_review(cur, event_id, proof, "current_subscription_mismatch", telegram_id=telegram_id, event_type=event_type)
         return {"result": SUBSCRIPTION_REFUND_REVIEW_REQUIRED, "reason": "current_subscription_mismatch", "telegram_id": telegram_id}
+    if proof.get("verified_invoice_scan"):
+        # A refunded upgrade must never consume the remainder of an older entitlement.
+        cur.execute("""
+            SELECT 1 FROM payment_events
+            WHERE telegram_id = %s AND id <> %s AND payment_status = 'succeeded'
+              AND amount_paid > 0 AND period_end > (NOW() AT TIME ZONE 'UTC')
+            UNION ALL
+            SELECT 1 FROM access_events WHERE telegram_id = %s
+              AND ((event_type = 'stripe_invoice_paid' AND old_expiry > (NOW() AT TIME ZONE 'UTC')
+                    AND stripe_event_id = (SELECT stripe_event_id FROM payment_events WHERE id = %s))
+                   OR (event_type IN ('manual_set_expiry', 'manual_give_access', 'gift_access_applied')
+                       AND new_expiry > (NOW() AT TIME ZONE 'UTC')))
+            LIMIT 1
+        """, (telegram_id, payment_event_id, telegram_id, payment_event_id))
+        if cur.fetchone():
+            reason = "overlapping_access_requires_review"
+            enqueue_subscription_refund_review(cur, event_id, proof, reason, telegram_id=telegram_id, event_type=event_type)
+            return {"result": SUBSCRIPTION_REFUND_REVIEW_REQUIRED, "reason": reason, "telegram_id": telegram_id}
     if old_expiry and old_expiry > payment_period_end + timedelta(seconds=SUBSCRIPTION_REFUND_EXPIRY_TOLERANCE_SECONDS):
         enqueue_subscription_refund_review(cur, event_id, proof, "current_expiry_exceeds_refunded_period", telegram_id=telegram_id, event_type=event_type)
         return {"result": SUBSCRIPTION_REFUND_REVIEW_REQUIRED, "reason": "current_expiry_exceeds_refunded_period", "telegram_id": telegram_id}
@@ -3604,7 +3630,7 @@ def apply_subscription_refund_reconciliation(cur, event_id, proof, source="strip
     record_access_event_cur(
         cur,
         telegram_id,
-        SUBSCRIPTION_REFUND_REVOKE_EVENT if source == "stripe_webhook" else MANUAL_ACCESS_REVOKED_EVENT,
+        SUBSCRIPTION_REFUND_REVOKE_EVENT if source in ("stripe_webhook", "stripe_refund_scan") else MANUAL_ACCESS_REVOKED_EVENT,
         source=source,
         old_expiry=old_expiry,
         new_expiry=new_expiry,
@@ -24795,10 +24821,22 @@ async def scheduled_process_bookable_class_deadlines():
     )
 
 
+async def scheduled_subscription_refund_scan():
+    return await run_scheduled_with_lock(
+        "subscription_refund_scan", hourly_schedule_slot(),
+        lambda: subscription_refund_scan.run_scan(stripe, get_db_conn, apply_subscription_refund_reconciliation),
+        lease_minutes=45,
+    )
+
+
 def register_scheduler_jobs_once():
     global SCHEDULER_JOBS_REGISTERED
     if SCHEDULER_JOBS_REGISTERED:
         return
+    scheduler.add_job(
+        scheduled_subscription_refund_scan, 'cron', minute=12,
+        misfire_grace_time=300, coalesce=True, max_instances=1,
+    )
     scheduler.add_job(
         scheduled_check_subscriptions_and_reminders,
         'cron',

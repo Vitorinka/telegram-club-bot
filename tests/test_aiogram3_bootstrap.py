@@ -7587,7 +7587,7 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
         for call in set_webhook.await_args_list:
             self.assertEqual(call.kwargs["secret_token"], TEST_ENV["WEBHOOK_SECRET"])
         self.assertEqual(get_info.await_count, 2)
-        self.assertEqual(len(fake_scheduler.jobs), 13)
+        self.assertEqual(len(fake_scheduler.jobs), 14)
         self.assertTrue(hasattr(self.main, "scheduled_apply_reserved_gifts"))
         self.assertTrue(hasattr(self.main, "scheduled_process_bookable_class_deadlines"))
         self.assertEqual(fake_scheduler.start_calls, 1)

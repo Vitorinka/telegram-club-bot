@@ -13669,6 +13669,56 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
             cur.close()
             conn.close()
 
+    def test_subscription_refund_scan_reconciles_once_and_protects_overlap(self):
+        main = import_main()
+        run_migrations(self.get_conn)
+        scan = main.subscription_refund_scan
+        end = datetime.utcnow() + timedelta(days=100)
+        conn = self.get_conn()
+        try:
+            with conn.cursor() as cur:
+                for uid in (801, 802):
+                    cur.execute("""
+                        INSERT INTO users (telegram_id, paid, expiry_date, auto_renew,
+                                           stripe_customer_id, stripe_subscription_id)
+                        VALUES (%s, TRUE, %s, FALSE, %s, %s)
+                    """, (uid, end, f"cus_{uid}", f"sub_{uid}"))
+                    cur.execute("""
+                        INSERT INTO payment_events (telegram_id, stripe_event_id, event_type, invoice_id,
+                            stripe_customer_id, stripe_subscription_id, payment_kind, billing_reason,
+                            payment_status, period_end, amount_paid, currency)
+                        VALUES (%s, %s, 'invoice.payment_succeeded', %s, %s, %s,
+                                %s, %s, 'succeeded', %s, 24000, 'eur')
+                    """, (uid, f"evt_{uid}", f"in_{uid}", f"cus_{uid}", f"sub_{uid}",
+                          "recurring" if uid == 801 else "adjustment",
+                          "subscription_cycle" if uid == 801 else "subscription_update", end))
+                    cur.execute("""
+                        INSERT INTO access_events (telegram_id, stripe_event_id, event_type, old_expiry, new_expiry)
+                        VALUES (%s, %s, 'stripe_invoice_paid', %s, %s)
+                    """, (uid, f"evt_{uid}", end - timedelta(days=180 if uid == 801 else 60), end))
+                    cur.execute("""
+                        INSERT INTO subscription_refund_reconciliations
+                            (reconciliation_key, charge_id, reconciliation_result, review_reason)
+                        VALUES (%s, %s, 'review_required', 'missing_payment_match_ids')
+                    """, (f"charge:ch_{uid}", f"ch_{uid}"))
+            conn.commit()
+        finally:
+            conn.close()
+        self.assertEqual(scan.candidates(self.get_conn), ["in_801", "in_802"])
+        for uid, results in [(801, ["access_revoked", "already_reconciled"]),
+                             (802, ["review_required", "review_required"])]:
+            proof = dict(reconciliation_key=f"charge:ch_{uid}", charge_id=f"ch_{uid}",
+                         invoice_id=f"in_{uid}", customer_id=f"cus_{uid}", subscription_id=f"sub_{uid}",
+                         amount_refunded=24000, currency="eur", refund_status="succeeded", verified_invoice_scan=True)
+            for expected in results:
+                self.assertEqual(scan.apply_verified(self.get_conn, main.apply_subscription_refund_reconciliation,
+                                                     proof.copy()), expected)
+        self.assertEqual(scan.candidates(self.get_conn), ["in_802"])
+        self.assertEqual(self.query_one("SELECT paid, expiry_date FROM users WHERE telegram_id=802"), (True, end))
+        self.assertEqual(self.query_all("SELECT telegram_id, status FROM subscription_removal_events"), [(801, "pending")])
+        self.assertEqual(self.query_all("SELECT telegram_id, event_type FROM access_events WHERE source='stripe_refund_scan'"),
+                         [(801, main.SUBSCRIPTION_REFUND_REVOKE_EVENT)])
+
     def test_subscription_refund_charge_and_refund_events_share_revoked_payment_concurrently(self):
         main = import_main()
         run_migrations(self.get_conn)
