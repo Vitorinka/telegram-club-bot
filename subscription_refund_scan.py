@@ -77,6 +77,7 @@ def inspect_invoice(api, invoice_id):
         proof.update(reconciliation_key="charge:" + charge_id, charge_id=charge_id, proof_model="charge")
         if len(refunds) == 1:
             proof["refund_id"] = object_id(refunds[0])
+            proof["refund_created"] = value(refunds[0], "created")
     if not charge_id or any(
         value(r, "status") != "succeeded" or value(r, "currency") != currency
         or not isinstance(value(r, "amount"), int) or value(r, "amount") <= 0

@@ -1873,12 +1873,13 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
         self.assertNotIn("None", payload["text"])
         self.assertEqual(payload["new_expiry"], "2026-09-01T00:00:00")
 
-    def test_routine_payment_success_is_log_only_but_payment_problem_is_durable_real_postgres(self):
+    def test_payment_success_and_problem_are_durable_per_admin_real_postgres(self):
         run_migrations(self.get_conn)
         main = import_main()
         conn = self.get_conn()
         cur = conn.cursor()
         try:
+            cur.execute("INSERT INTO users (telegram_id,first_name,last_name) VALUES (9809,'Анна','А & Б')")
             admin_ids = [111, 222]
             with mock.patch.object(main, "ADMIN_IDS", admin_ids):
                 self.assertEqual(
@@ -1893,7 +1894,7 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
                         datetime(2026, 9, 1, 0, 0),
                         "evt_pg_admin_success",
                     ),
-                    0,
+                    2,
                 )
                 duplicate_result = main.enqueue_admin_payment_success(
                     cur,
@@ -1906,7 +1907,7 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
                     datetime(2026, 9, 1, 0, 0),
                     "evt_pg_admin_success",
                 )
-                self.assertEqual(duplicate_result, 0)
+                self.assertEqual(duplicate_result, len(admin_ids))
                 cur.execute(
                     """
                     SELECT COUNT(*), COUNT(DISTINCT telegram_id), COUNT(DISTINCT delivery_key)
@@ -1915,7 +1916,7 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
                       AND delivery_key LIKE 'stripe-admin:evt_pg_admin_success:payment_success:%'
                     """
                 )
-                self.assertEqual(cur.fetchone(), (0, 0, 0))
+                self.assertEqual(cur.fetchone(), (2, 2, 2))
                 self.assertEqual(
                     main.enqueue_admin_payment_problem(
                         cur,
@@ -1941,7 +1942,7 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
             ORDER BY delivery_key
             """
         )
-        self.assertEqual(len(rows), 2)
+        self.assertEqual(len(rows), 4)
         self.assertEqual({row[1] for row in rows}, {111, 222})
         self.assertEqual({row[2] for row in rows}, {"stripe_admin_message"})
         self.assertEqual({row[3] for row in rows}, {"pending"})
@@ -1950,6 +1951,8 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
             [
                 "stripe-admin:evt_pg_admin_failed:invoice_payment_failed:111",
                 "stripe-admin:evt_pg_admin_failed:invoice_payment_failed:222",
+                "stripe-admin:evt_pg_admin_success:payment_success:111",
+                "stripe-admin:evt_pg_admin_success:payment_success:222",
             ],
         )
         row_counts = self.query_all(
@@ -1961,7 +1964,7 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
             ORDER BY telegram_id
             """
         )
-        self.assertEqual(row_counts, [(111, 1), (222, 1)])
+        self.assertEqual(row_counts, [(111, 2), (222, 2)])
         key_counts = self.query_all(
             """
             SELECT delivery_key, COUNT(*)
@@ -1972,7 +1975,8 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
         )
         self.assertTrue(all(count == 1 for _, count in key_counts))
         payloads = [json.loads(row[4]) for row in rows]
-        self.assertFalse(any("Тип: первая оплата" in payload["text"] for payload in payloads))
+        self.assertTrue(all("Новая оплата подтверждена" in p["text"] for p in payloads[2:]))
+        self.assertTrue(all("Анна А &amp; Б" in p["text"] and p["parse_mode"] == "HTML" for p in payloads))
         self.assertTrue(any("банк отклонил карту" in payload["text"] for payload in payloads))
         self.assertTrue(all("None" not in payload["text"] for payload in payloads))
 
@@ -8626,7 +8630,7 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
              mock.patch.object(main.asyncio, "to_thread", mock.AsyncMock(side_effect=stripe_after_pointer_change)):
             asyncio.run(main.sync_stripe_user_command(message, SimpleNamespace(args=str(user_id))))
 
-        self.assertIn("Stripe subscription пользователя изменилась", message.replies[0][0])
+        self.assertIn("Подписка Stripe изменилась", message.replies[0][0])
         self.assertNotIn("sub_A", message.replies[0][0])
         self.assertNotIn("sub_B", message.replies[0][0])
         self.assertEqual(self.query_one(
@@ -8804,7 +8808,7 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
 
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["reason"], "stripe_identity_changed")
-        self.assertIn("Stripe subscription пользователя изменилась", result["admin_message"])
+        self.assertIn("Подписка Stripe изменилась", result["admin_message"])
         self.assertNotIn("sub_A", result["admin_message"])
         self.assertNotIn("sub_B", result["admin_message"])
         member.assert_not_awaited()
@@ -11768,7 +11772,7 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
             FROM message_delivery_events
             WHERE delivery_key LIKE %s
               AND payload_json LIKE '%%CRITICAL%%'
-        """, (f"gift:{reference}:gift_admin_problem:%",))[0]
+        """, (f"gift:{reference}:late:gift_admin_problem:%",))[0]
         self.assertEqual(alert_count, len(main.ADMIN_IDS))
 
     def test_gift_async_payment_failed_cancels_terminal_session_in_source(self):
@@ -13763,7 +13767,7 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
             conn.close()
         api = mock.Mock()
         refund = dict(id="re_803", charge="ch_803", payment_intent="pi_803", amount=24000,
-                      currency="eur", status="succeeded")
+                      currency="eur", status="succeeded", created=1793872800)
         charge = dict(id="ch_803", payment_intent="pi_803", customer="cus_803", refunded=True,
                       amount=24000, amount_refunded=24000, currency="eur")
         api.Charge.retrieve.return_value = charge
@@ -13822,6 +13826,21 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
             self.assertNotIn(803, [x[0] for x in main.fetch_expired_access_candidates()])
             self.assertEqual(self.query_one("SELECT status FROM subscription_removal_events WHERE telegram_id=803"),
                              ("db_finalized",))
+            for admin in main.ADMIN_IDS:
+                alerts = [json.loads(row[0]) for row in self.query_all(
+                    "SELECT payload_json FROM message_delivery_events "
+                    "WHERE delivery_type='stripe_admin_message' AND telegram_id=%s", (admin,))]
+                self.assertCountEqual([a["category"] for a in alerts], [
+                    "subscription_refund_review_required", "subscription_refund_access_revoked",
+                    "removal_warning", "removal_confirmed"])
+                by_kind = {a["category"]: a for a in alerts}
+                refund_text = by_kind["subscription_refund_access_revoked"]["text"]
+                self.assertIn("240 €", refund_text)
+                self.assertIn("5 ноября 2026 года", refund_text)
+                self.assertIn("поставлено в очередь", refund_text)
+                self.assertIn("не подтверждено", by_kind["removal_warning"]["text"])
+                self.assertIn("полный возврат", by_kind["removal_confirmed"]["text"])
+                self.assertEqual(by_kind["removal_confirmed"]["confirm_member_id"], 803)
             api.Subscription.delete.assert_not_called()
             api.Subscription.modify.assert_not_called()
 

@@ -288,7 +288,7 @@ class GiftAccessTests(unittest.TestCase):
         self.assertIn("token_hash", migration_sql)
         self.assertNotIn("raw_token", migration_sql)
 
-    def test_gift_admin_text_uses_public_reference_not_token_hash(self):
+    def test_gift_admin_text_hides_reference_and_token_hash(self):
         row = {
             "public_reference": "GIFT-ABCD1234ABCD1234",
             "purchaser_telegram_id": 123,
@@ -297,8 +297,10 @@ class GiftAccessTests(unittest.TestCase):
             "status": "paid_unclaimed",
             "token_hash": "secret-hash",
         }
-        text = self.main.gift_admin_text("Gift", row)
-        self.assertIn("id_***CD1234", text)
+        text = self.main.gift_admin_text("paid", row)
+        self.assertIn("Подарочный сертификат оплачен", text)
+        self.assertIn("12 месяцев", text)
+        self.assertNotIn("CD1234", text)
         self.assertNotIn("GIFT-ABCD1234ABCD1234", text)
         self.assertNotIn("secret-hash", text)
 

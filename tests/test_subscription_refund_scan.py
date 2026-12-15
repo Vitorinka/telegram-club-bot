@@ -109,7 +109,8 @@ class RefundScanTest(unittest.TestCase):
                      or (isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
                          and n.targets[0].id.startswith("SUBSCRIPTION_REFUND_")
                          and isinstance(n.value, ast.Constant))]
-        ns = dict(ADMIN_IDS=[], datetime=datetime, timedelta=timedelta)
+        import admin_notices
+        ns = dict(ADMIN_IDS=[], datetime=datetime, timedelta=timedelta, notices=admin_notices)
         for name in ("record_access_event_cur safe_delivery_hash safe_log_id enqueue_subscription_refund_review "
                      "cancel_access_restoration_deliveries_after_revoke enqueue_subscription_refund_group_removal "
                      "insert_subscription_refund_reconciliation enqueue_stripe_admin_message safe_admin_context_reference").split():

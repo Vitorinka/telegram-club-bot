@@ -630,7 +630,10 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Оплата прошла успешно 🤍", payment_payload["text"])
         self.assertIn("Спасибо, что присоединились", payment_payload["text"])
         self.assertNotIn("Подписка успешно продлена", payment_payload["text"])
-        self.assertFalse(self.admin_delivery_inserts(conn))
+        admins = self.admin_delivery_inserts(conn)
+        self.assertEqual(len(admins), len(self.main.ADMIN_IDS))
+        self.assertEqual({row[1] for row in admins}, set(self.main.ADMIN_IDS))
+        self.assertIn("Новая оплата подтверждена", json.loads(adapted_json_value(admins[0][3]))["text"])
 
     async def test_invoice_webhook_enqueues_renewal_success_with_new_expiry(self):
         event_id = "evt_invoice_renewal_success"
@@ -667,7 +670,10 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("None", payload_data["text"])
         rejoin_payload = json.loads(adapted_json_value(deliveries["stripe:%s:rejoin_invite" % event_id][3]))
         self.assertNotIn("Подписка успешно продлена", rejoin_payload["text"])
-        self.assertFalse(self.admin_delivery_inserts(conn))
+        admins = self.admin_delivery_inserts(conn)
+        self.assertEqual(len(admins), len(self.main.ADMIN_IDS))
+        self.assertEqual({row[1] for row in admins}, set(self.main.ADMIN_IDS))
+        self.assertIn("Абонемент продлён", json.loads(adapted_json_value(admins[0][3]))["text"])
 
     async def test_invoice_exact_subscription_uses_effective_db_expiry_for_notices(self):
         event_id = "evt_invoice_effective_exact"
@@ -718,7 +724,10 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(payment_params[15], stripe_period_expiry)
         self.assertEqual(access_params[4], effective_expiry)
-        self.assertFalse(self.admin_delivery_inserts(conn))
+        admins = self.admin_delivery_inserts(conn)
+        self.assertEqual(len(admins), len(self.main.ADMIN_IDS))
+        self.assertEqual({row[1] for row in admins}, set(self.main.ADMIN_IDS))
+        self.assertIn("1 ноября 2026 года", json.loads(adapted_json_value(admins[0][3]))["text"])
 
     async def test_invoice_customer_fallback_uses_effective_db_expiry_for_notices(self):
         event_id = "evt_invoice_effective_customer"
@@ -803,9 +812,12 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
         payload_data = json.loads(adapted_json_value(deliveries["stripe:%s:payment_recovered" % event_id][3]))
         self.assertIn("Подписка снова активна", payload_data["text"])
         self.assertIn(datetime.utcfromtimestamp(subscription.current_period_end).strftime("%d.%m.%Y"), payload_data["text"])
-        self.assertFalse(self.admin_delivery_inserts(conn))
+        admins = self.admin_delivery_inserts(conn)
+        self.assertEqual(len(admins), len(self.main.ADMIN_IDS))
+        self.assertEqual({row[1] for row in admins}, set(self.main.ADMIN_IDS))
+        self.assertIn("Оплата после отказа", json.loads(adapted_json_value(admins[0][3]))["text"])
 
-    async def test_admin_success_is_log_only_and_does_not_rollback_payment_flow(self):
+    async def test_admin_notice_failure_does_not_rollback_payment_flow(self):
         event_id = "evt_invoice_admin_formatting_failure"
         payload, event, subscription = self.invoice_payment_event(event_id)
         request = FakeStripeRequest(payload, {"Stripe-Signature": "sig", "Content-Type": "application/json"})
@@ -829,6 +841,7 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
              patch.object(self.main, "reset_checkout_retry_state_after_success"), \
              patch.object(self.main.asyncio, "to_thread", AsyncMock(return_value=subscription)), \
              patch.object(self.main, "get_db_conn", return_value=conn), \
+             patch.object(self.main, "enqueue_admin_payment_success", side_effect=ValueError("notice")), \
              self.assertLogs(level="INFO") as logs:
             response = await self.main.stripe_webhook(request)
 
@@ -841,12 +854,12 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("INSERT INTO payment_events", sql)
         self.assertIn("INSERT INTO access_events", sql)
         self.assertIn("SAVEPOINT admin_payment_notification", sql)
-        self.assertNotIn("ROLLBACK TO SAVEPOINT admin_payment_notification", sql)
+        self.assertIn("ROLLBACK TO SAVEPOINT admin_payment_notification", sql)
         deliveries = self.delivery_map(conn)
         self.assertIn("stripe:%s:renewal_success" % event_id, deliveries)
         self.assertFalse(self.admin_delivery_inserts(conn))
         log_output = "\n".join(logs.output)
-        self.assertIn("ADMIN_NOTIFICATION_SUPPRESSED", log_output)
+        self.assertIn("ADMIN_PAYMENT_NOTIFICATION_ENQUEUE_FAILED", log_output)
         self.assertIn("category=renewal_success", log_output)
 
     async def test_bot_dispatcher_storage_and_app_are_created(self):
@@ -1093,12 +1106,12 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result["status"], "failed")
                     self.assertEqual(result["reason"], "stripe_unavailable")
                     self.assertIn("Не удалось проверить активный период в Stripe", result["admin_message"])
-                    self.assertIn("ref: restore_access_stripe_sync:", result["admin_message"])
+                    self.assertNotIn("ref:", result["admin_message"])
                 else:
                     self.assertEqual(result["status"], "completed")
                     self.assertEqual(result["reason"], "stripe_not_active")
                     self.assertIn("Подписка Stripe не активна", result["admin_message"])
-                    self.assertIn("status: past_due", result["admin_message"])
+                    self.assertIn("оплата просрочена", result["admin_message"])
                 self.assertFalse(any("UPDATE users" in query for query, _ in read_conn.cursor_obj.queries))
                 member.assert_not_awaited()
 
@@ -1197,7 +1210,7 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result["status"], "failed")
         self.assertIn("Оплаченный период подтверждён", result["admin_message"])
-        self.assertIn("Telegram-проверка", result["admin_message"])
+        self.assertIn("проверка в Telegram", result["admin_message"])
         self.assertNotIn("Активный оплаченный период не подтверждён", result["admin_message"])
         self.assertNotIn("bot is not admin raw", result["admin_message"])
 
@@ -1225,7 +1238,7 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
             })
 
         self.assertEqual(result["status"], "failed")
-        self.assertIn("Stripe-данные синхронизированы", result["admin_message"])
+        self.assertIn("Данные Stripe обновлены", result["admin_message"])
         self.assertNotIn("Данные пользователя не изменены", result["admin_message"])
         self.assertNotIn("raw telegram failure", result["admin_message"])
         self.assertTrue(any("UPDATE users" in query for query, _ in sync_conn.cursor_obj.queries))
@@ -1247,7 +1260,7 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
             })
 
         self.assertEqual(result["status"], "failed")
-        self.assertIn("бан не снят", result["admin_message"])
+        self.assertIn("блокировка не снята", result["admin_message"])
         self.assertNotIn("Активный оплаченный период не подтверждён", result["admin_message"])
         self.assertNotIn("bot lacks rights raw", result["admin_message"])
 
@@ -1267,7 +1280,7 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["reason"], "stripe_unavailable")
         self.assertIn("Не удалось проверить активный период в Stripe", result["admin_message"])
-        self.assertIn("ref:", result["admin_message"])
+        self.assertNotIn("ref:", result["admin_message"])
         self.assertNotIn("Подписка Stripe не активна", result["admin_message"])
         self.assertNotIn("cus_raw", result["admin_message"])
         self.assertNotIn("sub_123", result["admin_message"])
@@ -1297,7 +1310,7 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
 
                 self.assertEqual(result["status"], "completed")
                 self.assertEqual(result["reason"], "stripe_not_active")
-                self.assertIn(f"status: {status}", result["admin_message"])
+                self.assertIn("оплата просрочена" if status == "past_due" else "отменена", result["admin_message"])
                 self.assertFalse(any("INSERT INTO message_delivery_events" in query for query, _ in read_conn.cursor_obj.queries))
                 member.assert_not_awaited()
 
@@ -1344,10 +1357,10 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
 
         expected = (
             "⚠️ Будущий оплаченный период Stripe не подтверждён\n\n"
-            "telegram_id: 123\n"
-            "status: active\n"
-            "Найденный период уже завершился.\n"
-            "Доступ не восстановлен, delivery не создан."
+            "Участница: профиль Telegram •••123\n"
+            "Статус подписки: активна\n\n"
+            "Найденный период уже завершился. Доступ не восстановлен. "
+            "Проверьте последний платёж."
         )
         self.assertEqual(result["status"], "completed")
         self.assertEqual(result["reason"], "stripe_period_not_future")
@@ -1590,8 +1603,39 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
             "sub_123", source="admin_command", requested_telegram_id=123,
             requested_by_admin_id=1,
         )
-        self.assertIn("30.11.2026 06:34", message.replies[0][0])
+        self.assertIn("30 ноября 2026 года, 09:34 МСК", message.replies[0][0])
         self.assertTrue(read_conn.closed)
+
+    async def test_job_failure_notice_is_private_and_does_not_show_raw_error(self):
+        async def fail():
+            raise RuntimeError("sensitive exception")
+
+        conn = FakeConnection(fetches=[("admin-1",)])
+        with patch.object(self.main, "ADMIN_IDS", [1, 1, -999, 0]), \
+             patch.object(self.main, "claim_scheduled_job", return_value={
+                 "status": "claimed", "owner_id": "test", "claim_generation": 1}), \
+             patch.object(self.main, "fail_scheduled_job", return_value="failed"), \
+             patch.object(self.main, "get_db_conn", side_effect=[FakeConnection(), conn]), \
+             self.assertRaisesRegex(RuntimeError, "sensitive exception"):
+            await self.main.run_scheduled_with_lock("subscription_refund_scan", "test-slot", fail)
+        deliveries = self.admin_delivery_inserts(conn)
+        self.assertEqual([row[1] for row in deliveries], [1])
+        text = json.loads(adapted_json_value(deliveries[0][3]))["text"]
+        self.assertIn("сверка возвратов", text)
+        self.assertNotIn("sensitive exception", text)
+        self.assertNotIn("subscription_refund_scan", text)
+
+    async def test_admin_sync_unavailable_does_not_claim_success(self):
+        user = (True, datetime(2026, 12, 27), "sub_123", "cus_old", False, None, False)
+        message = FakeIncomingMessage(user_id=1)
+        with patch.object(self.main, "get_db_conn", return_value=FakeConnection(fetches=[user])), \
+             patch.object(self.main, "sync_stripe_subscription_state", AsyncMock(
+                 return_value={"status": "sync_unavailable", "updated": False})):
+            await self.main.sync_stripe_user_command(message, SimpleNamespace(args="123"))
+        text = message.replies[0][0]
+        self.assertIn("Проверьте подписку", text)
+        self.assertNotIn("завершена", text)
+        self.assertNotIn("sync_unavailable", text)
 
     async def test_canonical_stripe_sync_retrieves_before_db_worker(self):
         period_end = int(datetime(2026, 11, 30, 6, 34).timestamp())
@@ -1705,7 +1749,7 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
              ):
             await self.main.sync_stripe_user_command(message, SimpleNamespace(args="123"))
         reply = message.replies[0][0]
-        self.assertIn("Stripe subscription пользователя изменилась", reply)
+        self.assertIn("Подписка Stripe изменилась", reply)
         self.assertNotIn("sub_A", reply)
 
     async def test_restore_access_stripe_identity_changed_fails_without_delivery(self):
@@ -1726,7 +1770,7 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["reason"], "stripe_identity_changed")
-        self.assertIn("Stripe subscription пользователя изменилась", result["admin_message"])
+        self.assertIn("Подписка Stripe изменилась", result["admin_message"])
         self.assertNotIn("sub_A", result["admin_message"])
         self.assertNotIn("sub_B", result["admin_message"])
         self.assertEqual(sync_conn.rollbacks, 1)
@@ -2999,11 +3043,10 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
             },
         )
 
-        self.assertIn("🔁 Повторная попытка оплаты предложена", text)
-        self.assertIn("Последняя попытка: 30.07.2026 07:15 UTC", text)
-        self.assertIn("Напоминание: отправлено", text)
-        self.assertIn("Тариф: не определён", text)
-        self.assertIn("Reference: first_purchase_recovery:safe", text)
+        self.assertIn("🔁 Напоминание об оплате отправлено", text)
+        self.assertIn("Последняя попытка: 30 июля 2026 года, 10:15 МСК", text)
+        self.assertNotIn("unknown", text)
+        self.assertNotIn("first_purchase_recovery:safe", text)
         self.assertNotIn("2026-07-30T10:15:00+03:00", text)
 
         invalid_text = self.main.build_first_purchase_recovery_admin_sent_text(
@@ -3016,7 +3059,7 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
                 "safe_ref": "first_purchase_recovery:safe",
             },
         )
-        self.assertIn("Последняя попытка: не определена", invalid_text)
+        self.assertNotIn("Последняя попытка:", invalid_text)
         self.assertNotIn("not-a-date", invalid_text)
         self.assertNotIn("raw_error", invalid_text)
 
@@ -4016,8 +4059,8 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(admin_payloads), len(self.main.ADMIN_IDS))
                 self.assertTrue(all(payload["severity"] == "CRITICAL" for payload in admin_payloads))
                 alert_text = admin_payloads[0]["text"]
-                self.assertIn("client_reference_id/metadata.telegram_id missing, invalid, or conflicting", alert_text)
-                self.assertIn("access_granted: false", alert_text)
+                self.assertIn("Не удалось определить владельца заказа", alert_text)
+                self.assertIn("Доступ не выдан", alert_text)
                 self.assertNotIn(result.event_id, alert_text)
                 self.assertNotIn("cs_identity", alert_text)
 
@@ -4047,8 +4090,8 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(admin_payloads), len(self.main.ADMIN_IDS))
                 self.assertTrue(all(payload["severity"] == "CRITICAL" for payload in admin_payloads))
                 alert_text = admin_payloads[0]["text"]
-                self.assertIn("metadata.days missing or invalid", alert_text)
-                self.assertIn("access_granted: false", alert_text)
+                self.assertIn("Срок абонемента не подтверждён", alert_text)
+                self.assertIn("Доступ не выдан", alert_text)
                 self.assertNotIn(result.event_id, alert_text)
 
     async def test_checkout_invalid_days_notify_failure_still_releases_claim_and_returns_500(self):
@@ -4167,8 +4210,8 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
         admin_payloads = [json.loads(adapted_json_value(params[3])) for params in self.admin_delivery_inserts(conn)]
         self.assertEqual(len(admin_payloads), len(self.main.ADMIN_IDS))
         self.assertTrue(all(payload["severity"] == "CRITICAL" for payload in admin_payloads))
-        self.assertIn("access_granted: false", admin_payloads[0]["text"])
-        self.assertIn("checkout_session_row_missing", admin_payloads[0]["text"])
+        self.assertIn("Доступ не выдан", admin_payloads[0]["text"])
+        self.assertIn("Не найден соответствующий заказ", admin_payloads[0]["text"])
 
     async def test_checkout_completed_row_identity_tariff_or_mode_mismatch_fails_closed(self):
         cases = (
@@ -4226,7 +4269,7 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
         admin_payloads = [json.loads(adapted_json_value(params[3])) for params in self.admin_delivery_inserts(audit_conn)]
         self.assertEqual(len(admin_payloads), len(self.main.ADMIN_IDS))
         self.assertTrue(all(payload["severity"] == "CRITICAL" for payload in admin_payloads))
-        self.assertIn("users_customer_conflict", admin_payloads[0]["text"])
+        self.assertIn("Не совпадают данные подписки", admin_payloads[0]["text"])
 
     async def test_known_unique_violation_populates_existing_owner_in_audit_transaction(self):
         class KnownUniqueViolation(self.main.psycopg2_errors.UniqueViolation):
@@ -4261,7 +4304,8 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(conflict_insert[2], "[123,999]")
         admin_payloads = [json.loads(adapted_json_value(params[3])) for params in self.admin_delivery_inserts(audit_conn)]
-        self.assertIn("existing_telegram_id: 999", admin_payloads[0]["text"])
+        self.assertNotIn("existing_telegram_id: 999", admin_payloads[0]["text"])
+        self.assertIn("Проверьте владельца подписки", admin_payloads[0]["text"])
 
     async def test_unknown_unique_violation_returns_500_and_releases_event(self):
         class UnknownUniqueViolation(self.main.psycopg2_errors.UniqueViolation):
@@ -4803,8 +4847,8 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
         alert_text = payloads[0]["text"]
         self.assertEqual(payloads[0]["severity"], "INFO")
         self.assertIn("ℹ️ Повторный запрос ссылки на оплату", alert_text)
-        self.assertIn("Попыток за последние 5 минут: 3", alert_text)
-        self.assertIn("Активная Stripe Checkout ссылка была отправлена пользователю повторно.", alert_text)
+        self.assertIn("Запросов за последние 5 минут: 3", alert_text)
+        self.assertIn("Действующая ссылка отправлена повторно.", alert_text)
         self.assertNotIn("не удалось создать ссылку оплаты", alert_text)
         self.assertNotIn("Оплата не завершена", alert_text)
         self.assertNotIn("Stripe Checkout успешно создан", alert_text)
@@ -4965,9 +5009,9 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertIn("⚠️ Не удалось подготовить оплату", text)
-        self.assertIn("Этап: Checkout", text)
-        self.assertIn("Причина: checkout_session_retrieve_failed", text)
-        self.assertIn("Error ref: checkout_preparation_failed:safe-ref", text)
+        self.assertIn("Причина: не удалось проверить действующую ссылку в Stripe", text)
+        self.assertNotIn("checkout_session_retrieve_failed", text)
+        self.assertNotIn("safe-ref", text)
         self.assertNotIn("Оплата не завершена", text)
         self.assertNotIn("не удалось создать ссылку оплаты", text)
 
@@ -6102,9 +6146,9 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
         mark_processed.assert_awaited_once_with(event_id, 1)
         release.assert_not_awaited()
         admin_payload = json.loads(adapted_json_value(self.admin_delivery_inserts(conn)[0][3]))
-        self.assertIn("Напоминание через 24 часа: не применимо", admin_payload["text"])
-        self.assertNotIn("Напоминание через 24 часа: запланировано", admin_payload["text"])
-        self.assertIn("payment_failed message: поставлено в outbox", admin_payload["text"])
+        self.assertIn("Платёж не прошёл", admin_payload["text"])
+        self.assertNotIn("24 часа", admin_payload["text"])
+        self.assertIn("Уведомление участнице поставлено в очередь", admin_payload["text"])
 
     async def test_payment_problem_classification_event_types_and_unknown_fallback(self):
         self.assertEqual(
@@ -6259,7 +6303,8 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(notify_admins.await_count, 1)
         alert_text = notify_admins.await_args_list[0].args[0]
         self.assertNotIn("evt_group_limit_secret", alert_text)
-        self.assertIn("delivery_hash:", alert_text)
+        self.assertNotIn("delivery_hash:", alert_text)
+        self.assertIn("Проверьте права бота", alert_text)
         self.assertNotIn("evt_***secret", alert_text)
 
     async def test_rejoin_unban_bot_not_administrator_is_not_benign(self):
@@ -6578,7 +6623,10 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(deliveries["stripe:evt_checkout_boundary:rejoin_invite"][2], "stripe_rejoin_check")
         rejoin_payload = json.loads(adapted_json_value(deliveries["stripe:evt_checkout_boundary:rejoin_invite"][3]))
         self.assertNotIn("Оплата прошла успешно", rejoin_payload["text"])
-        self.assertFalse(self.admin_delivery_inserts(conn))
+        admins = self.admin_delivery_inserts(conn)
+        self.assertEqual(len(admins), len(self.main.ADMIN_IDS))
+        self.assertEqual({row[1] for row in admins}, set(self.main.ADMIN_IDS))
+        self.assertIn("Новая оплата подтверждена", json.loads(adapted_json_value(admins[0][3]))["text"])
         self.assertEqual(conn.commits, 1)
 
     async def test_checkout_payment_failed_user_gets_recovered_success_delivery(self):
@@ -6596,7 +6644,10 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
             deliveries["stripe:evt_checkout_payment_recovered:payment_recovered"][3]
         ))
         self.assertIn("Подписка снова активна", payload_data["text"])
-        self.assertFalse(self.admin_delivery_inserts(result.conn))
+        admins = self.admin_delivery_inserts(result.conn)
+        self.assertEqual(len(admins), len(self.main.ADMIN_IDS))
+        self.assertEqual({row[1] for row in admins}, set(self.main.ADMIN_IDS))
+        self.assertIn("Оплата после отказа", json.loads(adapted_json_value(admins[0][3]))["text"])
         update_sql = "\n".join(queries)
         self.assertIn("payment_failed = FALSE", update_sql)
         self.assertIn("payment_failed_at = NULL", update_sql)
@@ -7429,7 +7480,10 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
         get_member.assert_not_awaited()
         self.assertTrue(conn.closed)
         self.assertEqual(len(self.user_delivery_inserts(conn)), 2)
-        self.assertFalse(self.admin_delivery_inserts(conn))
+        admins = self.admin_delivery_inserts(conn)
+        self.assertEqual(len(admins), len(self.main.ADMIN_IDS))
+        self.assertEqual({row[1] for row in admins}, set(self.main.ADMIN_IDS))
+        self.assertIn("Новая оплата подтверждена", json.loads(adapted_json_value(admins[0][3]))["text"])
         self.assertEqual(conn.rollbacks, 0)
 
     async def test_invoice_future_expiry_kicked_user_gets_rejoin_task_and_link(self):
@@ -7543,7 +7597,7 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(params[2] != "stripe_admin_message" for params in self.delivery_inserts(conn)))
         admin_payloads = [json.loads(adapted_json_value(params[3])) for params in self.admin_delivery_inserts(conn)]
         self.assertEqual(len(admin_payloads), len(self.main.ADMIN_IDS))
-        self.assertTrue(any("не найден срок периода подписки" in payload["text"] for payload in admin_payloads))
+        self.assertTrue(any("не удалось подтвердить срок подписки" in payload["text"] for payload in admin_payloads))
         self.assertTrue(all("None" not in payload["text"] for payload in admin_payloads))
         self.assertEqual(conn.commits, 1)
 
@@ -8022,7 +8076,8 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
         notify.assert_awaited_once()
         notified_text = notify.await_args.args[0]
         self.assertIn("2026-08", notified_text)
-        self.assertIn("ref:", notified_text)
+        self.assertNotIn("ref:", notified_text)
+        self.assertIn("Расписание сохранено", notified_text)
         self.assertNotIn(raw_file_id, notified_text)
         self.assertNotIn(raw_file_id, "\n".join(logs.output))
 
@@ -8314,7 +8369,7 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
             })
         output = "\n".join(captured.output)
         self.assertEqual(failed["status"], "failed")
-        self.assertIn("ref:", failed["admin_message"])
+        self.assertNotIn("ref:", failed["admin_message"])
         self.assertNotIn(raw_customer, output)
         self.assertNotIn(raw_portal, output)
         self.assertNotIn(raw_customer, failed["admin_message"])
@@ -9221,7 +9276,44 @@ class Aiogram3BootstrapTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(customer, alert)
         self.assertNotIn(subscription, alert)
         self.assertNotIn("https://checkout.stripe.com/", alert)
-        self.assertIn(self.main.safe_log_id(customer), alert)
+        self.assertNotIn(self.main.safe_log_id(customer), alert)
+        self.assertIn("Новая оплата заблокирована", alert)
+
+    async def test_removal_confirmation_requires_telegram_absence_and_private_admin(self):
+        main = self.main
+        for state in ("left", "member", "unavailable"):
+            with self.subTest(state=state):
+                check = AsyncMock(return_value=SimpleNamespace(status=state))
+                if state == "unavailable":
+                    check.side_effect = TimeoutError("do not display")
+                payload = json.dumps({
+                    "text": "Участница исключена из клуба", "confirm_member_id": 321,
+                    "confirmation_warning": "Проверьте статус вручную", "parse_mode": "HTML",
+                })
+                rows = [("notice", 1, "stripe_admin_message", payload, 1, None, 1)]
+                with patch.object(main, "ADMIN_IDS", [1]), \
+                     patch.object(main, "get_db_conn", side_effect=[FakeConnection(), FakeConnection()]), \
+                     patch.object(main, "claim_pending_message_deliveries", return_value=rows), \
+                     patch.object(main.bot, "get_chat_member", check), \
+                     patch.object(main.bot, "send_message", AsyncMock()) as send, \
+                     patch.object(main, "mark_delivery_sent", return_value="sent"):
+                    await main.process_pending_message_deliveries()
+                check.assert_awaited_once_with(chat_id=int(main.GROUP_ID), user_id=321)
+                expected = "Участница исключена из клуба" if state == "left" else "Проверьте статус вручную"
+                send.assert_awaited_once_with(1, expected, parse_mode="HTML")
+
+    async def test_non_admin_cannot_receive_admin_delivery_even_if_queued(self):
+        main = self.main
+        for kind in ("stripe_admin_message", "gift_admin_success"):
+            with self.subTest(kind=kind), patch.object(main, "ADMIN_IDS", [1]), \
+                 patch.object(main, "get_db_conn", side_effect=lambda: FakeConnection()), \
+                 patch.object(main, "claim_pending_message_deliveries", return_value=[
+                     ("private", 321, kind, '{"text":"private"}', 1, None, 1)]), \
+                 patch.object(main.bot, "send_message", AsyncMock()) as send, \
+                 patch.object(main, "notify_admins", AsyncMock()), \
+                 patch.object(main, "mark_delivery_failed", return_value="permanently_failed"):
+                await main.process_pending_message_deliveries()
+                send.assert_not_awaited()
 
     def test_restore_access_summary_redacts_stripe_identity(self):
         customer = "cus_restore_private_123456"
