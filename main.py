@@ -14,6 +14,7 @@ import stripe
 import newme27
 import subscription_refund_scan
 import admin_notices as notices
+import broadcast_format
 import psycopg2
 import uuid
 from psycopg2 import pool as psycopg2_pool
@@ -11227,82 +11228,102 @@ async def cancel_handler(message: types.Message, state: FSMContext):
     await message.reply("✅ Действие отменено. Можете начать заново.")
 
 @router.message(F.content_type.in_(['photo', 'video']), StateFilter(PromoStates.waiting_for_media))
+@admin_private_only(ADMIN_IDS)
 async def promo_get_media(message: types.Message, state: FSMContext):
-    if message.photo:
-        file_id = message.photo[-1].file_id
-        media_type = 'photo'
-    else:
-        file_id = message.video.file_id
-        media_type = 'video'
-    await state.update_data(media_type=media_type, file_id=file_id)
-    await state.set_state(PromoStates.waiting_for_text)
-    await message.reply("✏️ Теперь отправьте текст сообщения.\n\n"
-                        "Можно использовать HTML-разметку (<b>жирный</b>, <i>курсив</i>).")
-
-@router.message(F.content_type == 'text', StateFilter(PromoStates.waiting_for_text))
-async def promo_get_text(message: types.Message, state: FSMContext):
-    text = message.html_text
-
-    if len(text) > 1000:
-        await message.reply(
-            f"⚠️ Текст слишком длинный для промо-рассылки с фото/видео.\n\n"
-            f"Сейчас: {len(text)} символов.\n"
-            f"Максимум: 1000 символов.\n\n"
-            f"Сократите текст и отправьте его еще раз."
-        )
-        return
-
-    data = await state.get_data()
-    media_type = data['media_type']
-    file_id = data['file_id']
-
-    kb = inline_keyboard([[
-        InlineKeyboardButton(text="✅ Да, отправить", callback_data="confirm_promo"),
-        InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_promo"),
-    ]])
-
-    await state.update_data(text=text)
-
+    media = message.photo[-1] if message.photo else message.video
     try:
-        if media_type == 'photo':
-            await message.reply_photo(
-                file_id,
-                caption=text + "\n\n---\n<i>Предпросмотр. Отправляем?</i>",
-                reply_markup=kb,
-                parse_mode="HTML"
-            )
-        else:
-            await message.reply_video(
-                file_id,
-                caption=text + "\n\n---\n<i>Предпросмотр. Отправляем?</i>",
-                reply_markup=kb,
-                parse_mode="HTML"
-            )
+        await state.set_data({"media_type": "photo" if message.photo else "video", "file_id": media.file_id})
+        await state.set_state(PromoStates.waiting_for_text)
+    except Exception as exc:
+        logging.error("PROMO_MEDIA_SAVE_FAILED: %s", type(exc).__name__)
+        await message.answer("Не удалось сохранить файл. Начните заново: /promo_trial.")
+        return
+    await message.answer(
+        "✏️ Теперь отправьте текст сообщения (до 1024 символов).\n\n"
+        "Используйте обычное форматирование Telegram. HTML-теги не нужны."
+    )
 
-    except Exception as e:
-        logging.error(f"Ошибка предпросмотра промо-рассылки: {e}")
-        await message.reply(
-            "❌ Не удалось создать предпросмотр.\n\n"
-            "Возможно, текст все еще слишком длинный или в нем есть ошибка форматирования. "
-            "Сократите текст и попробуйте снова."
+
+@router.message(StateFilter(PromoStates.waiting_for_text))
+@admin_private_only(ADMIN_IDS)
+async def promo_get_text(message: types.Message, state: FSMContext):
+    try:
+        data = await state.get_data()
+        if data.get("media_type") not in ("photo", "video") or not data.get("file_id"):
+            await message.answer("Не найдено фото или видео. Начните заново: /promo_trial.")
+            return
+        if data.get("preview"):
+            await state.update_data(preview=None)
+        text, entities = broadcast_format.caption_content(message)
+        if not text.strip():
+            raise broadcast_format.UnsupportedFormat
+        if len(text) > 1024:
+            await message.answer(
+                f"В подписи {len(text)} символов. Telegram разрешает не более 1024.\n"
+                "Сократите текст и отправьте его снова. Файл сохранён."
+            )
+            return
+
+        kb = inline_keyboard([[
+            InlineKeyboardButton(text="✅ Да, отправить", callback_data="confirm_promo"),
+            InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_promo"),
+        ]])
+        send = message.answer_photo if data["media_type"] == "photo" else message.answer_video
+        preview = await send(
+            data["file_id"], caption=text, caption_entities=entities, parse_mode=None, reply_markup=kb,
         )
+        await state.update_data(preview={
+            "message_id": preview.message_id, "text": text,
+            "entities": broadcast_format.serialize_entities(entities),
+            "media_type": data["media_type"], "file_id": data["file_id"],
+        })
+        logging.info("PROMO_PREVIEW_READY: type=%s length=%d entities=%d", message.content_type, len(text), len(entities))
+    except broadcast_format.UnsupportedFormat:
+        logging.warning("PROMO_UNSUPPORTED_CONTENT: type=%s", message.content_type)
+        await message.answer(
+            "Нужен текст без дополнительных вложений или сложных блоков. "
+            "Отправьте его снова. Чтобы отменить, введите /cancel."
+        )
+    except Exception as exc:
+        logging.error("PROMO_PREVIEW_FAILED: type=%s error=%s", message.content_type, type(exc).__name__)
+        await message.answer(
+            "Не удалось подготовить предпросмотр. Рассылка не запущена.\n"
+            "Попробуйте отправить текст ещё раз. Если ошибка повторится, начните заново: /promo_trial."
+        )
+
 
 @router.callback_query(F.data == "confirm_promo", StateFilter(PromoStates.waiting_for_text))
 @admin_private_only(ADMIN_IDS)
 async def promo_send(callback: types.CallbackQuery, state: FSMContext):
-    data = await state.get_data()
-    text = data['text']
-    media_type = data['media_type']
-    file_id = data['file_id']
-
-    conn = get_db_conn()
-    cur = conn.cursor()
     try:
-        cur.execute("SELECT telegram_id FROM users WHERE paid = FALSE AND (blocked_bot IS NOT TRUE)")
-        users = cur.fetchall()
-    finally:
-        cur.close()
-        conn.close()
+        data = await state.storage.consume_data_value_once(
+            state.key, "preview", "message_id", callback.message.message_id,
+        )
+        if not data:
+            await callback.answer("Предпросмотр устарел или уже использован.", show_alert=True)
+            return
+        text = data["text"]
+        entities = broadcast_format.restore_entities(data)
+        media_type = data["media_type"]
+        file_id = data["file_id"]
+        conn = get_db_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT telegram_id FROM users WHERE paid = FALSE AND (blocked_bot IS NOT TRUE)")
+                users = cur.fetchall()
+        finally:
+            conn.close()
+        await state.clear()
+    except Exception as exc:
+        logging.error("PROMO_PREPARE_FAILED: %s", type(exc).__name__)
+        await callback.message.answer("Рассылка не запущена. Подготовьте новый предпросмотр: /promo_trial.")
+        return
+    try:
+        await callback.answer("Рассылка началась.")
+    except Exception as exc:
+        logging.error("PROMO_CONFIRM_FAILED: %s", type(exc).__name__)
+        await callback.message.answer("Не удалось подтвердить отправку. Рассылка не запущена. Начните заново: /promo_trial.")
+        return
 
     kb = inline_keyboard([[
         InlineKeyboardButton(text="Начать пробную неделю", callback_data="sub_trial")
@@ -11314,17 +11335,15 @@ async def promo_send(callback: types.CallbackQuery, state: FSMContext):
 
     for (user_id,) in users:
         try:
-            if media_type == 'photo':
-                await bot.send_photo(user_id, file_id, caption=text, reply_markup=kb, parse_mode="HTML")
-            else:
-                await bot.send_video(user_id, file_id, caption=text, reply_markup=kb, parse_mode="HTML")
+            send = bot.send_photo if media_type == "photo" else bot.send_video
+            await send(user_id, file_id, caption=text, caption_entities=entities, reply_markup=kb, parse_mode=None)
             success += 1
         except TelegramForbiddenError:
             blocked += 1
             mark_user_blocked_bot(user_id)
         except Exception as e:
             failed += 1
-            logging.error(f"Ошибка промо-рассылки для {user_id}: {e}")
+            logging.error("PROMO_DELIVERY_FAILED: %s", type(e).__name__)
 
     await callback.message.answer(
         f"✅ Рассылка завершена.\n"
@@ -11332,15 +11351,18 @@ async def promo_send(callback: types.CallbackQuery, state: FSMContext):
         f"🚫 Заблокировали бота: {blocked}\n"
         f"⚠️ Другие ошибки: {failed}"
     )
-    await state.clear()
-    await callback.answer()
-
 @router.callback_query(F.data == "cancel_promo", StateFilter(PromoStates.waiting_for_text))
 @admin_private_only(ADMIN_IDS)
 async def promo_cancel(callback: types.CallbackQuery, state: FSMContext):
-    await callback.message.edit_text("❌ Рассылка отменена.")
+    preview = await state.storage.consume_data_value_once(
+        state.key, "preview", "message_id", callback.message.message_id,
+    )
+    if not preview:
+        await callback.answer("Предпросмотр устарел или уже использован.", show_alert=True)
+        return
     await state.clear()
-    await callback.answer()
+    await callback.answer("Рассылка отменена.", show_alert=True)
+    await callback.message.edit_reply_markup(reply_markup=None)
 
 class NewMeStates(StatesGroup):
     code = State()
@@ -14988,7 +15010,7 @@ async def broadcast(message: types.Message):
     if message.from_user.id not in ADMIN_IDS:
         return
 
-    text = message.text.replace('/broadcast ', '').strip()
+    text, entities = broadcast_format.command_content(message)
 
     if not text or text == '/broadcast':
         await message.answer("⚠️ Использование: /broadcast текст рассылки")
@@ -15005,7 +15027,7 @@ async def broadcast(message: types.Message):
         cur,
         message.from_user.id,
         "broadcast",
-        {"text": text, "telegram_ids": telegram_ids},
+        {"text": text, "telegram_ids": telegram_ids, "entities": broadcast_format.serialize_entities(entities)},
     )
     conn.commit()
     cur.close()
@@ -15020,7 +15042,7 @@ async def broadcast(message: types.Message):
         "Подтвердите рассылку.\n\n"
         f"Получателей: {preview['recipient_count']}\n"
         f"Длина: {preview['length']}\n"
-        f"Preview:\n{preview['preview']}",
+        f"Предпросмотр:\n{preview['preview']}",
         reply_markup=kb,
     )
 
@@ -22347,12 +22369,13 @@ async def execute_confirmed_billing_portal_resend(payload):
 
 async def execute_confirmed_broadcast(payload):
     text = payload.get("text", "")
+    entities = broadcast_format.restore_entities(payload)
     user_ids = payload.get("telegram_ids", [])
     sent = 0
     failed = 0
     for telegram_id in user_ids:
         try:
-            await bot.send_message(int(telegram_id), text)
+            await bot.send_message(int(telegram_id), text, entities=entities, parse_mode=None)
             sent += 1
         except Exception as e:
             failed += 1
