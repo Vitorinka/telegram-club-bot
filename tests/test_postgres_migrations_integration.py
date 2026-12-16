@@ -7176,6 +7176,46 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
             (user_id,),
         ), (True, new_expiry, "sub_new_9757"))
 
+    def test_broadcast_photo_survives_fsm_reload_and_confirmation_is_single_use(self):
+        run_migrations(self.get_conn)
+        main = import_main()
+        self.insert_recovery_user(701)
+        self.insert_recovery_user(702, paid=True)
+        self.insert_recovery_user(703, blocked_bot=True)
+
+        async def scenario():
+            key = StorageKey(bot_id=1, chat_id=1, user_id=1)
+
+            def reload_state():
+                return main.FSMContext(storage=PostgresFSMStorage(self.get_conn), key=key)
+
+            admin = SimpleNamespace(id=1)
+            msg = SimpleNamespace(
+                chat=SimpleNamespace(type="private"), from_user=admin, answer=mock.AsyncMock(),
+                photo=[SimpleNamespace(file_id="file")], content_type="text",
+                text="🎁 NEWME27", entities=[main.types.MessageEntity(type="bold", offset=3, length=7)],
+                answer_photo=mock.AsyncMock(return_value=SimpleNamespace(message_id=55)),
+            )
+            await main.promo_get_media(msg, reload_state())
+            self.assertEqual(await reload_state().get_state(), "PromoStates:waiting_for_text")
+            await main.promo_get_text(msg, reload_state())
+            preview = msg.answer_photo.await_args.kwargs
+            callback = SimpleNamespace(message=msg, from_user=admin, answer=mock.AsyncMock())
+            with mock.patch.object(main, "get_db_conn", side_effect=self.get_conn), \
+                    mock.patch.object(main.bot, "send_photo", new_callable=mock.AsyncMock) as send:
+                msg.message_id = 54
+                await main.promo_send(callback, reload_state())
+                send.assert_not_awaited()
+                msg.message_id = 55
+                await asyncio.gather(*(main.promo_send(callback, reload_state()) for _ in range(2)))
+                send.assert_awaited_once()
+                self.assertEqual(send.await_args.args, (701, "file"))
+                for field in ("caption", "caption_entities", "parse_mode"):
+                    self.assertEqual(send.await_args.kwargs[field], preview[field])
+                self.assertIsNone(await reload_state().get_state())
+
+        asyncio.run(scenario())
+
     def test_postgres_fsm_storage_roundtrip_isolation_concurrent_update_and_cleanup(self):
         run_migrations(self.get_conn)
 
